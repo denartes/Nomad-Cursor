@@ -6,6 +6,11 @@ and UHID report descriptor/encoding in app/src/main/java/com/denartes/nomad/curs
 are adapted from Nomad DEX, Copyright 2026 Nomad DEX contributors, licensed under
 the Apache License, Version 2.0. Source: https://github.com/denartes/Nomad-DEX
 
+The notification-based Wireless debugging pairing interaction in
+app/src/main/java/com/denartes/nomad/cursor/PairingNotification.kt and
+PairingReplyService.kt is adapted from Nomad DEX, Copyright 2026 Nomad DEX
+contributors, licensed under the Apache License, Version 2.0.
+
 The WADB Android library is distributed as an application dependency under the
 Apache License, Version 2.0. Copyright 2026 Trinadh Thatakula. Source:
 https://github.com/trinadhthatakula/WADB

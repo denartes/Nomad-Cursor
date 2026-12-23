@@ -5,11 +5,13 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <application
         android:allowBackup="false"
         android:label="Nomad Cursor"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@style/AppTheme">
         <activity
             android:name=".MainActivity"
             android:configChanges="keyboardHidden|orientation|screenSize"
@@ -20,6 +22,11 @@
             </intent-filter>
         </activity>
         <activity android:name=".TrackpadActivity" android:exported="false" />
+        <activity android:name=".DeveloperDiagnosticsActivity" android:exported="false" />
+        <service
+            android:name=".PairingReplyService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <service
             android:name=".MotionObservationService"
             android:exported="true"
@@ -36,7 +43,7 @@
             android:name=".CursorTileService"
             android:exported="true"
             android:icon="@android:drawable/ic_menu_compass"
-            android:label="Nomad Cursor test"
+            android:label="Nomad Cursor"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />

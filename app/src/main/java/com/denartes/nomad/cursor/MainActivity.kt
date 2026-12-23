@@ -1,281 +1,311 @@
 package com.denartes.nomad.cursor
 
-import android.accessibilityservice.AccessibilityServiceInfo
+import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.view.InputDevice
-import android.hardware.display.DisplayManager
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
-import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import com.trinadhthatakula.wadb.Wadb
+import java.io.Closeable
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
-    private var pairingPort: Int? = null
-    private var connectionPort: Int? = null
-    private var autoProbedPort: Int? = null
-    private var pairingWatch: java.io.Closeable? = null
-    private var connectionWatch: java.io.Closeable? = null
-    private lateinit var status: TextView
-    private lateinit var diagnostics: TextView
-    private lateinit var codeField: EditText
+    private val connectionCheckRunning = AtomicBoolean(false)
+    private var pairingDiscovery: Closeable? = null
+    private var connectionDiscovery: Closeable? = null
+    @Volatile private var pairingEndpoint: AdbEndpoint? = null
+    @Volatile private var connectionPort: Int? = null
+    @Volatile private var checkedPort: Int? = null
+    private lateinit var connectionStatus: TextView
+    private lateinit var pairingButton: Button
+    private lateinit var cursorButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(24, 24, 24, 24)
-        }
-        status = TextView(this).apply { textSize = 17f; text = "Wireless debugging: discovering…" }
-        diagnostics = TextView(this).apply { textSize = 12f }
-        codeField = EditText(this).apply {
-            hint = "6-digit pairing code"
-            inputType = android.text.InputType.TYPE_CLASS_NUMBER
-            setSingleLine(true)
-        }
-        val settings = getSharedPreferences(PointerSettings.PREFS, MODE_PRIVATE)
-        val pointerLabel = TextView(this)
-        content.addView(pointerLabel.apply { text = "Cursor sensitivity" })
-        content.addView(SeekBar(this).apply {
-            max = 275
-            progress = ((settings.getFloat(PointerSettings.POINTER_SENSITIVITY, 1f) - 0.25f) * 100).toInt().coerceIn(0, max)
-            setOnSeekBarChangeListener(sensitivityListener(settings, PointerSettings.POINTER_SENSITIVITY, pointerLabel))
-        })
-        pointerLabel.text = "Cursor sensitivity: %.2f".format(settings.getFloat(PointerSettings.POINTER_SENSITIVITY, 1f))
-        val scrollLabel = TextView(this)
-        content.addView(scrollLabel.apply { text = "Scroll sensitivity" })
-        content.addView(SeekBar(this).apply {
-            max = 275
-            progress = ((settings.getFloat(PointerSettings.SCROLL_SENSITIVITY, 1f) - 0.25f) * 100).toInt().coerceIn(0, max)
-            setOnSeekBarChangeListener(sensitivityListener(settings, PointerSettings.SCROLL_SENSITIVITY, scrollLabel))
-        })
-        scrollLabel.text = "Scroll sensitivity: %.2f".format(settings.getFloat(PointerSettings.SCROLL_SENSITIVITY, 1f))
-        content.addView(TextView(this).apply {
-            text = "Nomad Cursor · 0.1.0\nExperimental · intended target: Galaxy S25 / Android 15."
-            textSize = 20f
-        })
-        content.addView(status)
-        content.addView(codeField)
-        button(content, "Pair with Wireless debugging code") { pair() }
-        button(content, "Connect and probe capabilities") { probe() }
-        button(content, "Open trackpad gesture test") { startActivity(Intent(this, TrackpadActivity::class.java)) }
-        content.addView(TextView(this).apply {
-            text = "Quick Settings: use the tile editor to add “Nomad Cursor” as an emergency stop. Version 0.1.0 · Apache-2.0."
-            textSize = 14f
-        })
-        button(content, "Enable timed motion observation (30 s)") {
-            MotionObservationService.start(this, 30)
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-        button(content, "Stop observation") { MotionObservationService.stop(this) }
-        button(content, "Grant overlay test permission") {
-            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
-        }
-        button(content, "Start destructive overlay capture (10 s)") {
-            if (Settings.canDrawOverlays(this)) {
-                startService(Intent(this, OverlayCaptureService::class.java).putExtra(OverlayCaptureService.EXTRA_SECONDS, 10))
-            } else {
-                status.text = "Grant overlay permission first. This prototype visibly covers and consumes all touches."
-                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
-            }
-        }
-        button(content, "Stop overlay capture") { stopService(Intent(this, OverlayCaptureService::class.java)) }
-        button(content, "Open accessibility settings") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-        button(content, "Copy diagnostics") {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("Nomad Cursor diagnostics", diagnostics.text))
-            status.text = "Diagnostics copied."
-        }
-        button(content, "Refresh diagnostics") { refreshDiagnostics() }
-        content.addView(TextView(this).apply {
-            text = """
-                Trackpad test attempts native UHID mouse output on display 0 through the paired ADB shell. Cursor routing and event delivery are unverified until device testing.
-                Accessibility motion events (API 34+) are observe-only here: Android gives onMotionEvent no consume result. Do not treat this mode as system-wide interception.
-                The explicitly started overlay prototype consumes touch events and covers the screen. Mouse pass-through is unverified; use it only for the 10-second test. The Quick Settings tile stops it.
-                The 30-second watchdog disables requested motion sources. Add the Nomad Cursor tile in Quick Settings; it stops experiments and attempts to kill the remote UHID shell.
-                Experimental input interception remains disabled by default.
-            """.trimIndent()
-            textSize = 14f
-        })
-        content.addView(diagnostics, ViewGroup.LayoutParams.MATCH_PARENT, 500)
-        setContentView(ScrollView(this).apply { addView(content) })
-        refreshDiagnostics()
+        setContentView(createContent())
     }
 
     override fun onResume() {
         super.onResume()
         startDiscovery()
-        refreshDiagnostics()
+        updatePairingButton()
+    }
+
+    override fun onPause() {
+        closeDiscovery()
+        super.onPause()
     }
 
     override fun onDestroy() {
-        runCatching { pairingWatch?.close() }
-        runCatching { connectionWatch?.close() }
         worker.shutdownNow()
         super.onDestroy()
     }
 
-    private fun button(parent: LinearLayout, label: String, action: () -> Unit) {
-        parent.addView(Button(this).apply { text = label; setOnClickListener { action() } })
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) {
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) showPairingNotification()
+            else showToast("Allow notifications to enter the pairing code from Android's pairing dialog.")
+        }
     }
 
-    private fun sensitivityListener(
-        settings: android.content.SharedPreferences,
-        key: String,
-        label: TextView
-    ) = object : SeekBar.OnSeekBarChangeListener {
-        override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
-            val value = 0.25f + progress / 100f
-            label.text = "${if (key == PointerSettings.POINTER_SENSITIVITY) "Cursor" else "Scroll"} sensitivity: %.2f".format(value)
-            if (fromUser) settings.edit().putFloat(key, value).apply()
+    private fun createContent(): View {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(getColor(R.color.nomad_background))
         }
-        override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
-        override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+        content.addView(label("NOMAD CURSOR", 28f, R.color.nomad_text, Gravity.CENTER))
+        content.addView(label("A virtual trackpad for Android", 15f, R.color.nomad_secondary_text, Gravity.CENTER))
+        content.addView(space(24))
+
+        val statusPanel = panel()
+        statusPanel.addView(label("WIRELESS DEBUGGING", 12f, R.color.nomad_secondary_text))
+        connectionStatus = label("Checking local connection…", 16f, R.color.nomad_text)
+        connectionStatus.setOnClickListener {
+            connectionPort?.let { port ->
+                checkedPort = port
+                verifyConnection(port)
+            }
+        }
+        statusPanel.addView(connectionStatus)
+        content.addView(statusPanel, matchWidth())
+
+        pairingButton = Button(this).apply {
+            text = "Pair Wireless debugging"
+            isAllCaps = false
+            setOnClickListener { onPairAction() }
+        }
+        content.addView(pairingButton, matchWidth())
+        content.addView(space(18))
+
+        cursorButton = Button(this).apply {
+            text = "Enable Cursor"
+            textSize = 18f
+            isAllCaps = false
+            isEnabled = false
+            setOnClickListener { showToast(getString(R.string.cursor_unavailable)) }
+        }
+        content.addView(cursorButton, matchWidth())
+        content.addView(label(
+            getString(R.string.cursor_unavailable),
+            13f,
+            R.color.nomad_secondary_text,
+            Gravity.CENTER
+        ), matchWidth())
+        content.addView(space(20))
+
+        content.addView(label("Cursor sensitivity", 15f, R.color.nomad_text))
+        content.addView(sensitivity(PointerSettings.POINTER_SENSITIVITY, "Cursor"))
+        content.addView(label("Scroll sensitivity", 15f, R.color.nomad_text))
+        content.addView(sensitivity(PointerSettings.SCROLL_SENSITIVITY, "Scroll"))
+        content.addView(space(14))
+
+        val gestures = panel()
+        gestures.addView(label("GESTURES", 12f, R.color.nomad_secondary_text))
+        gestures.addView(label("One finger · move cursor\nTap · left click · double tap · double-click\nHold and move · drag\nTwo-finger tap · right-click\nTwo-finger movement · scroll", 14f, R.color.nomad_text))
+        content.addView(gestures, matchWidth())
+
+        content.addView(Button(this).apply {
+            text = "Developer diagnostics"
+            isAllCaps = false
+            setOnClickListener { startActivity(Intent(this@MainActivity, DeveloperDiagnosticsActivity::class.java)) }
+        }, matchWidth())
+        content.addView(Button(this).apply {
+            text = "About · Apache-2.0 · version 0.1.0"
+            isAllCaps = false
+            setOnClickListener { showToast("Nomad Cursor 0.1.0 · Apache License 2.0") }
+        }, matchWidth())
+        content.addView(label(
+            "System-wide touch interception is not yet verified on the target firmware. Cursor mode stays off until a safe capture and independent recovery path are established.",
+            12f,
+            R.color.nomad_secondary_text,
+            Gravity.CENTER
+        ), matchWidth())
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(content, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setBackgroundColor(getColor(R.color.nomad_background))
+        }
+        UiInsets.apply(this, scroll, dp(24), dp(28))
+        return scroll
+    }
+
+    private fun sensitivity(key: String, kind: String): View {
+        val prefs = getSharedPreferences(PointerSettings.PREFERENCES, MODE_PRIVATE)
+        return SeekBar(this).apply {
+            max = 275
+            progress = ((prefs.getFloat(key, 1f) - 0.25f) * 100).toInt().coerceIn(0, max)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
+                    if (fromUser) prefs.edit().putFloat(key, 0.25f + progress / 100f).apply()
+                }
+                override fun onStartTrackingTouch(bar: SeekBar) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar) = Unit
+            })
+            contentDescription = "$kind sensitivity"
+        }
+    }
+
+    private fun onPairAction() {
+        if (Wadb.hasIdentity(IDENTITY)) {
+            startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+            showToast("Already paired. Keep Wireless debugging enabled to reconnect automatically.")
+            return
+        }
+        val endpoint = pairingEndpoint
+        if (endpoint == null) {
+            startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
+            showToast("Enable Wireless debugging and open Android's “Pair device with pairing code” dialog.")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION_REQUEST)
+        } else {
+            showPairingNotification()
+        }
+    }
+
+    private fun showPairingNotification() {
+        val endpoint = pairingEndpoint
+        if (endpoint == null) {
+            showToast("Pairing endpoint is no longer available. Reopen Android's pairing dialog.")
+            return
+        }
+        if (PairingNotification.show(this, endpoint)) {
+            showToast("Enter the six-digit code in the Nomad Cursor notification.")
+        } else {
+            showToast("Enable Nomad Cursor notifications to use notification-based pairing.")
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+        }
     }
 
     private fun startDiscovery() {
+        closeDiscovery()
         if (!Wadb.isSupported()) {
-            status.text = "Wireless ADB pairing requires Android 12 or later."
+            setConnectionStatus("Wireless debugging pairing requires Android 12 or later.")
             return
         }
-        runCatching { pairingWatch?.close() }
-        runCatching { connectionWatch?.close() }
-        pairingPort = null
-        connectionPort = null
-        runCatching {
-            pairingWatch = Wadb.discoverPairingPort(this, { port ->
-                pairingPort = port
-                runOnUiThread { status.text = "Pairing endpoint ${port ?: "unavailable"}." }
-            }, { error ->
-                DiagnosticLog.add(this, "Pairing mDNS discovery failed: ${DiagnosticLog.throwable(error)}")
+        try {
+            pairingDiscovery = Wadb.discoverPairingPort(this, { port ->
+                pairingEndpoint = port?.let { AdbEndpoint(it, System.currentTimeMillis()) }
+                runOnUiThread { updatePairingButton() }
+            }, { failure ->
+                DiagnosticLog.add(this, "Wireless debugging pairing discovery failed: ${DiagnosticLog.throwable(failure)}")
             })
-            connectionWatch = Wadb.discoverConnectionPort(this, { port ->
+            connectionDiscovery = Wadb.discoverConnectionPort(this, { port ->
                 connectionPort = port
-                if (port != null) {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_CONNECTION_PORT, port).apply()
-                    if (Wadb.hasIdentity(IDENTITY) && autoProbedPort != port) {
-                        autoProbedPort = port
-                        runOnUiThread { probe() }
-                    }
-                } else {
-                    autoProbedPort = null
+                if (port == null) {
+                    checkedPort = null
+                    runOnUiThread { setConnectionStatus("Wireless debugging is unavailable.") }
+                } else if (Wadb.hasIdentity(IDENTITY) && checkedPort != port) {
+                    checkedPort = port
+                    verifyConnection(port)
+                } else if (!Wadb.hasIdentity(IDENTITY)) {
+                    runOnUiThread { setConnectionStatus("Wireless debugging found · pair once to connect.") }
                 }
-                runOnUiThread { status.text = "Wireless debugging connection endpoint ${port ?: "unavailable"}." }
-            }, { error ->
-                DiagnosticLog.add(this, "Connection mDNS discovery failed: ${DiagnosticLog.throwable(error)}")
+            }, { failure ->
+                DiagnosticLog.add(this, "Wireless debugging connection discovery failed: ${DiagnosticLog.throwable(failure)}")
             })
-            DiagnosticLog.add(this, "Started local WADB pairing and connection mDNS discovery.")
-        }.onFailure {
-            DiagnosticLog.add(this, "Could not start WADB discovery: ${DiagnosticLog.throwable(it)}")
-            status.text = "Discovery failed: ${it.message}"
+            DiagnosticLog.add(this, "Started local WADB pairing and connection discovery.")
+        } catch (failure: Throwable) {
+            DiagnosticLog.add(this, "Wireless debugging discovery could not start: ${DiagnosticLog.throwable(failure)}")
+            setConnectionStatus("Could not start Wireless debugging discovery.")
         }
     }
 
-    private fun pair() {
-        val port = pairingPort
-        val code = codeField.text.toString().trim()
-        if (port == null || !code.matches(Regex("\\d{6}"))) {
-            status.text = "Keep Android's pairing dialog open and enter its six-digit code."
-            return
-        }
-        status.text = "Pairing locally…"
+    private fun verifyConnection(port: Int) {
+        if (!connectionCheckRunning.compareAndSet(false, true)) return
         worker.execute {
-            runCatching {
-                Wadb.pair(port = port, pairingCode = code, identityName = IDENTITY, displayName = "Nomad Cursor")
-            }.onSuccess {
-                DiagnosticLog.add(this, "Wireless debugging pairing succeeded; pairing credentials are not logged.")
-                runOnUiThread {
-                    status.text = "Paired. Connecting to the available endpoint."
-                    connectionPort?.let { autoProbedPort = it; probe() }
+            try {
+                Wadb.connect(port, identityName = IDENTITY).use { session ->
+                    val uid = session.shell("id -u").stdout.trim()
+                    check(uid == "2000") { "Expected Android shell UID 2000, received $uid." }
                 }
-            }.onFailure {
-                val safeError = DiagnosticLog.throwable(it).replace(code, "[redacted]")
-                DiagnosticLog.add(this, "Wireless debugging pairing failed: $safeError")
-                runOnUiThread { status.text = "Pairing failed: ${it.message.orEmpty().replace(code, "[redacted]")}" }
+                runOnUiThread { setConnectionStatus("Connected · Wireless debugging is ready.") }
+            } catch (failure: Throwable) {
+                DiagnosticLog.add(this, "Wireless debugging reconnect failed: ${DiagnosticLog.throwable(failure)}")
+                runOnUiThread { setConnectionStatus("Paired, but connection failed · tap to retry.") }
+            } finally {
+                connectionCheckRunning.set(false)
             }
         }
     }
 
-    private fun probe() {
-        val port = connectionPort
-        if (port == null) {
-            status.text = "No Wireless debugging connection endpoint. Turn Wireless debugging on and refresh."
-            return
-        }
-        status.text = "Connecting and running local capability probes…"
-        worker.execute {
-            val report = buildString {
-                appendLine("Android API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
-                appendLine("Manufacturer=${Build.MANUFACTURER}; model=${Build.MODEL}; fingerprint=${Build.FINGERPRINT}")
-                appendLine("Accessibility setMotionEventSources available=${Build.VERSION.SDK_INT >= 34}")
-                appendLine("Touch source=0x${InputDevice.SOURCE_TOUCHSCREEN.toString(16)} mouse source=0x${InputDevice.SOURCE_MOUSE.toString(16)}")
-                runCatching {
-                    val infoClass = AccessibilityServiceInfo::class.java
-                    val motionSetter = infoClass.getMethod("setMotionEventSources", Int::class.javaPrimitiveType)
-                    val serviceCallback = android.accessibilityservice.AccessibilityService::class.java
-                        .getMethod("onMotionEvent", android.view.MotionEvent::class.java)
-                    appendLine("Runtime accessibility APIs: ${motionSetter.name}, ${serviceCallback.name}")
-                }.onFailure { appendLine("Runtime accessibility API probe failed: ${DiagnosticLog.throwable(it)}") }
-                runCatching {
-                    val managerClass = Class.forName("android.hardware.input.InputManager")
-                    val monitor = managerClass.methods.firstOrNull { it.name == "monitorGestureInput" }
-                    appendLine("Runtime hidden monitorGestureInput reflection=${monitor?.toGenericString() ?: "not exposed"}")
-                }.onFailure { appendLine("Hidden InputManager API reflection failed: ${DiagnosticLog.throwable(it)}") }
-                runCatching {
-                    val display = (getSystemService(DISPLAY_SERVICE) as DisplayManager)
-                        .getDisplay(android.view.Display.DEFAULT_DISPLAY)
-                    appendLine("Primary display=${display?.displayId} size=${display?.mode?.physicalWidth}x${display?.mode?.physicalHeight}")
-                }.onFailure { appendLine("Primary display probe failed: ${DiagnosticLog.throwable(it)}") }
-                appendLine("Enabled Nomad accessibility service=${isAccessibilityEnabled()}")
-                appendLine("WADB supported=${Wadb.isSupported()}")
-                runCatching {
-                    Wadb.connect(port, identityName = IDENTITY).use { session ->
-                        val result = session.shell(
-                            "id; id -u; getprop ro.build.version.release; getprop ro.build.version.sdk; " +
-                                "getprop ro.build.fingerprint; ls -l /dev/uhid 2>&1; " +
-                                "test -r /dev/uhid && echo UHID_READABLE || echo UHID_NOT_READABLE; " +
-                                "test -w /dev/uhid && echo UHID_WRITABLE || echo UHID_NOT_WRITABLE; " +
-                                                    "cmd input help 2>&1; cmd package check-permission android.permission.MONITOR_INPUT com.android.shell 2>&1; " +
-                                                    "cmd package check-permission android.permission.INJECT_EVENTS com.android.shell 2>&1; " +
-                                                    "dumpsys input | grep -i -A4 -B2 'Nomad Cursor' 2>&1; service list | grep -i input"
-                        )
-                        appendLine("ADB shell exit=${result.exitCode}")
-                        appendLine("ADB shell stdout:\n${result.stdout}")
-                        appendLine("ADB shell stderr:\n${result.stderr}")
-                    }
-                }.onFailure { appendLine("ADB connection/probe exception:\n${DiagnosticLog.throwable(it)}") }
-            }
-            DiagnosticLog.add(this, "Capability probe completed:\n$report")
-            runOnUiThread { status.text = "Probe complete. Review or copy diagnostics."; refreshDiagnostics() }
+    private fun updatePairingButton() {
+        if (!::pairingButton.isInitialized) return
+        pairingButton.text = when {
+            Wadb.hasIdentity(IDENTITY) -> "Wireless debugging settings"
+            pairingEndpoint != null -> "Pair using Android notification"
+            else -> "Set up Wireless debugging"
         }
     }
 
-    private fun isAccessibilityEnabled(): Boolean {
-        val manager = getSystemService(ACCESSIBILITY_SERVICE) as android.view.accessibility.AccessibilityManager
-        val expected = "$packageName/${MotionObservationService::class.java.name}"
-        return manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-            .any { it.id == expected }
+    private fun closeDiscovery() {
+        runCatching { pairingDiscovery?.close() }
+        runCatching { connectionDiscovery?.close() }
+        pairingDiscovery = null
+        connectionDiscovery = null
+        checkedPort = null
     }
 
-    private fun refreshDiagnostics() {
-        diagnostics.text = DiagnosticLog.get(this)
+    private fun setConnectionStatus(text: String) {
+        if (::connectionStatus.isInitialized) connectionStatus.text = text
     }
+
+    private fun panel() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(18), dp(14), dp(18), dp(14))
+        setBackgroundColor(getColor(R.color.nomad_surface))
+    }
+
+    private fun label(text: String, size: Float, color: Int, gravity: Int = Gravity.START) =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            setTextColor(getColor(color))
+            this.gravity = gravity
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
+    private fun space(height: Int) = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(1, dp(height))
+    }
+
+    private fun matchWidth() = LinearLayout.LayoutParams(
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        ViewGroup.LayoutParams.WRAP_CONTENT
+    ).apply {
+        bottomMargin = dp(8)
+    }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+
+    private fun showToast(message: String) =
+        android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
 
     companion object {
         const val PREFS = "cursor_connection"
         const val KEY_CONNECTION_PORT = "last_connection_port"
         private const val IDENTITY = "nomad-cursor"
+        private const val NOTIFICATION_PERMISSION_REQUEST = 20
     }
 }

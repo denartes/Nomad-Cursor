@@ -65,7 +65,6 @@ class TrackpadActivity : Activity() {
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
-            detector.onTouchEvent(event)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> controller.down(event.x, event.y, event.eventTime)
                 MotionEvent.ACTION_POINTER_DOWN -> {
@@ -79,6 +78,7 @@ class TrackpadActivity : Activity() {
                 MotionEvent.ACTION_UP -> controller.up(event.eventTime).forEach { bridge?.perform(it) }
                 MotionEvent.ACTION_CANCEL -> controller.cancel().forEach { bridge?.perform(it) }
             }
+            detector.onTouchEvent(event)
             invalidate()
             return true
         }

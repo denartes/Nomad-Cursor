@@ -16,17 +16,19 @@ Nomad Cursor is an experimental Android application for investigating a phone-as
 
 The watchdog gives the accessibility observation request a maximum of 120 seconds; the UI starts a 30-second experiment. Turning the accessibility service off in Android settings stops delivery independently of this app's UI. The Quick Settings tile requests stop. UHID test process has a separate two-minute lifetime and destroys the virtual device on exit. Closing the trackpad test disconnects its terminal and releases buttons/device.
 
+The normal home screen intentionally contains no experimental controls. Its cursor activation button and Quick Settings tile remain unavailable until system-wide touch interception and independent emergency recovery can be validated on the target firmware. The tile can still stop a running developer experiment.
+
 ## Setup and initial device test
 
 1. Install the debug APK produced by CI.
 2. Enable **Developer options → Wireless debugging**.
-3. Keep Android's **Pair device with pairing code** dialog open, enter its six-digit code in Nomad Cursor and pair.
-4. Reopen the app or wait for mDNS discovery, then run **Connect and probe capabilities**.
+3. Keep Android's **Pair device with pairing code** dialog open, then tap **Pair using Android notification** in Nomad Cursor. Enter the six-digit code directly in the notification action, matching the Nomad DEX pairing interaction.
+4. Reopen the app or wait for mDNS discovery; an existing Keystore identity reconnects automatically. Developer diagnostics has the capability probe.
 5. Review and copy diagnostics. They include build fingerprint, shell identity, command/API availability and full exception text, but do not log the pairing code or ADB identity.
 6. To observe motion events, tap **Enable timed motion observation** and enable “Nomad Cursor motion diagnostics” in Accessibility settings. Return to the app to review diagnostics. This is observation only, not interception.
 7. Open the trackpad gesture test to attempt primary-display UHID creation. Test native cursor appearance, movement, click, scroll, and cleanup. If the device does not respond, copy diagnostics before reconnecting.
 8. For the overlay experiment only, grant “Display over other apps”, start the explicitly labeled 10-second test, and verify touches are consumed, mouse source behavior is recorded, and the overlay is removed. Do not run this while unsaved work is open.
-9. Add the Nomad Cursor tile from the Quick Settings tile editor. It stops local observation/overlay experiments and attempts to kill the paired UHID shell process; the shell process also has its own two-minute cleanup timer.
+9. Add the Nomad Cursor tile from the Quick Settings tile editor. Cursor activation is marked unavailable; while a developer experiment is active, the tile stops local observation/overlay experiments and attempts to kill the paired UHID shell process.
 
 Wireless debugging should only be enabled on a network you trust. Re-pair if authorization is revoked or app data is cleared. Pairing is local; no remote service is used.
 

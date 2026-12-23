@@ -22,8 +22,9 @@ class CursorTileService : TileService() {
         ) ||
             overlayUntil > System.currentTimeMillis() || uhidUntil > System.currentTimeMillis()
         qsTile?.apply {
-            state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-            label = if (active) "Stop Cursor experiment" else "Cursor experiments off"
+            state = if (active) Tile.STATE_ACTIVE else Tile.STATE_UNAVAILABLE
+            label = if (active) "Stop experiment" else "Cursor unavailable"
+            subtitle = if (active) "Tap to stop" else "Input capture not verified"
             updateTile()
         }
 
@@ -54,7 +55,8 @@ class CursorTileService : TileService() {
         }
         qsTile?.apply {
             state = Tile.STATE_INACTIVE
-            label = "Cursor experiments off"
+            label = "Cursor unavailable"
+            subtitle = "Input capture not verified"
             updateTile()
         }
     }

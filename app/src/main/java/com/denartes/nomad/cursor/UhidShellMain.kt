@@ -61,8 +61,12 @@ object UhidShellMain {
                     Thread.sleep(250)
                 }
             }.onFailure { System.err.println("UHID_RECOGNITION_PROBE_ERROR|${it.stackTraceToString()}") }
+            val mouse = checkNotNull(recognized) { "Android did not enumerate the created UHID mouse within 5 seconds." }
+            check(mouse.sources and android.view.InputDevice.SOURCE_MOUSE == android.view.InputDevice.SOURCE_MOUSE) {
+                "The enumerated UHID device does not advertise a mouse input source (sources=${mouse.sources})."
+            }
             println(
-                "UHID_DEVICE|${recognized?.id ?: "not-yet-visible"}|${recognized?.sources ?: 0}|" +
+                "UHID_DEVICE|${mouse.id}|${mouse.sources}|" +
                     "defaultDisplay=${android.view.Display.DEFAULT_DISPLAY}|routing=firmware-managed"
             )
             println("UHID_READY|display-routing-is-firmware-managed|pid=${android.os.Process.myPid()}")
