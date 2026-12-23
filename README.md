@@ -57,13 +57,19 @@ Do not treat untested items as validated. The APK has not been tested on physica
 
 ## Build from source
 
-Requires JDK 17 and Android SDK Platform 35:
+Requires JDK 21, Android SDK Platform 37.0 and Build-Tools 37.0.0:
 
 ```sh
-gradle :app:testDebugUnitTest :app:assembleDebug
+./gradlew :app:testDebugUnitTest :app:assembleDebug
 ```
 
-GitHub Actions runs unit tests and uploads `app/build/outputs/apk/debug/app-debug.apk`.
+The build uses Android Gradle Plugin 9.5.3 with its built-in Kotlin support and
+the Gradle 9.9.4 wrapper. WADB 1.0.2 requires compile SDK 37; the earlier
+published 1.0.0 and 1.0.1 releases also require SDK 37 or newer, so downgrading
+cannot resolve the AAR metadata requirement. `minSdk` remains 31 and `targetSdk`
+remains 35: compiling against SDK 37 does not change the Android 15 runtime
+target. GitHub Actions uses the same toolchain, runs unit tests and uploads
+`app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Attribution and license
 
