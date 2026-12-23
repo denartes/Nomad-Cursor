@@ -5,7 +5,9 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -16,6 +18,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
 class OverlayCaptureService : Service() {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var overlay: TextView? = null
     private var watchdog: ScheduledExecutorService? = null
     private var stopAt = 0L
@@ -74,6 +77,12 @@ class OverlayCaptureService : Service() {
     }
 
     private fun stopCapture() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            if (!mainHandler.post { stopCapture() }) {
+                DiagnosticLog.add(this, "Overlay watchdog could not post removal to the main looper.")
+            }
+            return
+        }
         runCatching {
             overlay?.let { getSystemService(WindowManager::class.java).removeView(it) }
         }.onFailure { DiagnosticLog.add(this, "Overlay removal failed: ${DiagnosticLog.throwable(it)}") }

@@ -2,6 +2,7 @@ package com.denartes.nomad.cursor
 
 import android.content.Context
 import com.trinadhthatakula.wadb.Wadb
+import com.trinadhthatakula.wadb.WadbSession
 import com.trinadhthatakula.wadb.WadbTerminal
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -13,6 +14,7 @@ class UhidBridge(context: Context, private val onDiagnostic: (String) -> Unit) :
     private val connectionExecutor = Executors.newSingleThreadExecutor()
     private val commandExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var terminal: WadbTerminal? = null
+    @Volatile private var session: WadbSession? = null
     private val starting = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val movementQueued = AtomicBoolean(false)
@@ -28,13 +30,15 @@ class UhidBridge(context: Context, private val onDiagnostic: (String) -> Unit) :
         if (closed.get()) return
         connectionExecutor.execute {
             try {
-                val session = Wadb.connect(port, identityName = IDENTITY)
-                val shellUid = session.shell("id -u").stdout.trim()
+                val connected = Wadb.connect(port, identityName = IDENTITY)
+                session = connected
+                val shellUid = connected.shell("id -u").stdout.trim()
                 check(shellUid == "2000") { "Expected paired Android shell UID 2000, got $shellUid." }
-                val opened = session.openTerminal()
+                val opened = connected.openTerminal()
                 if (closed.get()) {
                     opened.close()
-                    session.close()
+                    connected.close()
+                    session = null
                     starting.set(false)
                     return@execute
                 }
@@ -65,18 +69,33 @@ class UhidBridge(context: Context, private val onDiagnostic: (String) -> Unit) :
                                         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                                             .putLong(KEY_ACTIVE_UNTIL, 0).apply()
                                     }
+                                    line.contains("UHID_PROCESS_EXIT") -> {
+                                        ready = false
+                                        runCatching { opened.close() }
+                                        runCatching { connected.close() }
+                                    }
                                 }
                             }
                         }
                     }.onFailure { onDiagnostic("UHID terminal reader failed: ${DiagnosticLog.throwable(it)}") }
                     ready = false
                     starting.set(false)
+                    if (terminal === opened) terminal = null
+                    if (session === connected) session = null
+                    runCatching { opened.close() }
+                    runCatching { connected.close() }
                     appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                         .putLong(KEY_ACTIVE_UNTIL, 0).apply()
                 }, "nomad-cursor-uhid-output").apply { isDaemon = true; start() }
             } catch (failure: Throwable) {
                 ready = false
                 starting.set(false)
+                val opened = terminal
+                terminal = null
+                runCatching { opened?.close() }
+                val connected = session
+                session = null
+                runCatching { connected?.close() }
                 appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                     .putLong(KEY_ACTIVE_UNTIL, 0).apply()
                 onDiagnostic("Could not start UHID service: ${DiagnosticLog.throwable(failure)}")
@@ -131,7 +150,9 @@ class UhidBridge(context: Context, private val onDiagnostic: (String) -> Unit) :
         if (!closed.compareAndSet(false, true)) return
         runCatching { commandExecutor.submit { terminal?.sendLine("STOP") }.get(250, TimeUnit.MILLISECONDS) }
         runCatching { terminal?.close() }
+        runCatching { session?.close() }
         terminal = null
+        session = null
         ready = false
         starting.set(false)
         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
