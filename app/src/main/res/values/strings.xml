@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Nomad Cursor</string>
+    <string name="accessibility_description">Experimental motion-event diagnostics. This service does not consume touch events.</string>
+</resources>
