@@ -11,7 +11,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.SystemClock
 import com.trinadhthatakula.wadb.Wadb
 import java.util.concurrent.Executors
 import android.content.ComponentName
@@ -21,7 +20,6 @@ class CursorModeService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var bridge: UhidBridge? = null
     private var startWatchdog: Runnable? = null
-    private var activeWatchdog: Runnable? = null
     private val recoveryWatchdog = object : Runnable {
         override fun run() {
             if (RecoveryReadiness.check(this@CursorModeService, logFailure = true) != RecoveryStatus.READY) {
@@ -56,7 +54,7 @@ class CursorModeService : Service() {
                 )
             }
         }.onFailure {
-            DiagnosticLog.add(this, "Independent emergency stop could not reach the shell process; its 30-second watchdog remains active: ${DiagnosticLog.throwable(it)}")
+            DiagnosticLog.add(this, "Independent emergency stop could not reach the shell process: ${DiagnosticLog.throwable(it)}")
         }
     }
 
@@ -68,7 +66,6 @@ class CursorModeService : Service() {
             return
         }
         val port = intent.getIntExtra(EXTRA_PORT, -1)
-        val seconds = intent.getIntExtra(EXTRA_SECONDS, 30).coerceIn(5, 30)
         if (port !in 1..65535) {
             DiagnosticLog.add(this, "Cursor mode refused: no valid discovered Wireless debugging port.")
             stopSelf()
@@ -79,7 +76,6 @@ class CursorModeService : Service() {
         val saved = prefs.edit()
             .putBoolean(KEY_ACTIVE, true)
             .putBoolean(KEY_READY, false)
-            .putLong(KEY_DEADLINE, SystemClock.elapsedRealtime() + START_TIMEOUT_MS + seconds * 1000L)
             .putInt(KEY_PORT, port)
             .putInt(KEY_BOOT_COUNT, MotionObservationService.bootCount(this))
             .commit()
@@ -114,13 +110,9 @@ class CursorModeService : Service() {
                                 runtimeActive = true
                                 prefs.edit()
                                     .putBoolean(KEY_READY, true)
-                                    .putLong(KEY_DEADLINE, SystemClock.elapsedRealtime() + seconds * 1000L)
                                     .apply()
                                 getSystemService(NotificationManager::class.java)
-                                    .notify(NOTIFICATION_ID, notification("Cursor active · safety stop in $seconds seconds."))
-                                activeWatchdog = Runnable {
-                                    stopMode("Cursor safety timeout expired.")
-                                }.also { handler.postDelayed(it, seconds * 1000L) }
+                                    .notify(NOTIFICATION_ID, notification("Cursor active · tap Disable Cursor or use the emergency button gesture to stop."))
                                 refreshTile()
                             }
                         }
@@ -130,8 +122,8 @@ class CursorModeService : Service() {
         )
         bridge = activeBridge
         UhidBridge.setActive(activeBridge)
-        activeBridge.start(port, seconds)
-        DiagnosticLog.add(this, "Started privileged UHID startup; accessibility touchscreen capture will activate only after both readiness checks pass. Maximum duration=$seconds seconds.")
+        activeBridge.start(port)
+        DiagnosticLog.add(this, "Started privileged UHID startup; accessibility touchscreen capture will activate only after both readiness checks pass.")
     }
 
     private fun stopMode(reason: String) {
@@ -140,10 +132,8 @@ class CursorModeService : Service() {
         runtimeActive = false
         refreshTile()
         startWatchdog?.let(handler::removeCallbacks)
-        activeWatchdog?.let(handler::removeCallbacks)
         handler.removeCallbacks(recoveryWatchdog)
         startWatchdog = null
-        activeWatchdog = null
         val oldBridge = bridge
         bridge = null
         val prefs = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
@@ -166,7 +156,6 @@ class CursorModeService : Service() {
         getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
             .putBoolean(KEY_ACTIVE, false)
             .putBoolean(KEY_READY, false)
-            .putLong(KEY_DEADLINE, 0)
             .apply()
         runtimeActive = false
         refreshTile()
@@ -217,7 +206,6 @@ class CursorModeService : Service() {
 
     override fun onDestroy() {
         startWatchdog?.let(handler::removeCallbacks)
-        activeWatchdog?.let(handler::removeCallbacks)
         handler.removeCallbacks(recoveryWatchdog)
         MotionObservationService.deactivateCursorCapture("Cursor mode service destroyed.")
         UhidBridge.setActive(null)
@@ -226,7 +214,6 @@ class CursorModeService : Service() {
         getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
             .putBoolean(KEY_ACTIVE, false)
             .putBoolean(KEY_READY, false)
-            .putLong(KEY_DEADLINE, 0)
             .apply()
         runtimeActive = false
         refreshTile()
@@ -238,11 +225,9 @@ class CursorModeService : Service() {
         const val ACTION_START = "com.denartes.nomad.cursor.action.START_CURSOR_TEST"
         const val ACTION_STOP = "com.denartes.nomad.cursor.action.STOP_CURSOR_TEST"
         const val EXTRA_PORT = "connection_port"
-        const val EXTRA_SECONDS = "capture_seconds"
         const val PREFERENCES = "cursor_mode"
         const val KEY_ACTIVE = "active"
         const val KEY_READY = "ready"
-        const val KEY_DEADLINE = "deadline"
         const val KEY_PORT = "connection_port"
         const val KEY_BOOT_COUNT = "boot_count"
         const val NOTIFICATION_ID = 202
@@ -254,7 +239,6 @@ class CursorModeService : Service() {
             val intent = Intent(context, CursorModeService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_PORT, port)
-                .putExtra(EXTRA_SECONDS, 30)
             if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
             else context.startService(intent)
         }
@@ -266,11 +250,10 @@ class CursorModeService : Service() {
         fun isActive(context: android.content.Context): Boolean {
             val prefs = context.getSharedPreferences(PREFERENCES, Service.MODE_PRIVATE)
             if (!prefs.getBoolean(KEY_ACTIVE, false)) return false
-            val stale = prefs.getInt(KEY_BOOT_COUNT, -1) != MotionObservationService.bootCount(context) ||
-                prefs.getLong(KEY_DEADLINE, 0) <= SystemClock.elapsedRealtime()
+            val stale = prefs.getInt(KEY_BOOT_COUNT, -1) != MotionObservationService.bootCount(context)
             if (stale) {
                 prefs.edit().putBoolean(KEY_ACTIVE, false).putBoolean(KEY_READY, false)
-                    .putLong(KEY_DEADLINE, 0).apply()
+                    .apply()
                 CursorTileService.refresh(context)
                 return false
             }
@@ -285,8 +268,7 @@ class CursorModeService : Service() {
             }.getOrNull()
             val isRunning = status?.getBoolean(RecoveryStatusProvider.KEY_CURSOR_ACTIVE) == true
             if (!isRunning) {
-                prefs.edit().putBoolean(KEY_ACTIVE, false).putBoolean(KEY_READY, false)
-                    .putLong(KEY_DEADLINE, 0).apply()
+                prefs.edit().putBoolean(KEY_ACTIVE, false).putBoolean(KEY_READY, false).apply()
                 CursorTileService.refresh(context)
             }
             return isRunning

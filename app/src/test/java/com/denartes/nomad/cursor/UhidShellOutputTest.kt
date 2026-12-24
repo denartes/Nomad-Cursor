@@ -18,11 +18,8 @@ class UhidShellOutputTest {
     @Test
     fun recognizesOnlyActualProtocolLines() {
         assertEquals(UhidShellEvent.READY, UhidShellOutput.classify("UHID_READY|pid=123"))
-        assertEquals(UhidShellEvent.CURSOR_TIMER_ARMED, UhidShellOutput.classify("CURSOR_TIMER_ARMED|seconds=30"))
-        assertEquals(UhidShellEvent.CURSOR_TIMER_ERROR, UhidShellOutput.classify("CURSOR_TIMER_ERROR|invalid"))
         assertEquals(UhidShellEvent.ERROR, UhidShellOutput.classify("UHID_ERROR|denied"))
         assertEquals(UhidShellEvent.STOPPED, UhidShellOutput.classify("UHID_STOPPED"))
-        assertEquals(UhidShellEvent.CURSOR_WATCHDOG_EXPIRED, UhidShellOutput.classify("CURSOR_WATCHDOG_EXPIRED"))
         assertEquals(UhidShellEvent.OTHER, UhidShellOutput.classify("output contains UHID_ERROR|denied"))
     }
 

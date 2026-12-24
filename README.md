@@ -10,13 +10,9 @@ Nomad Cursor turns an Android touchscreen into a system-wide virtual trackpad. I
 4. Return to Nomad Cursor and enable cursor mode. Touch gestures become native relative mouse movement, clicks, dragging and scrolling. Tap **Disable Cursor** to restore normal touchscreen behavior.
 5. Add the **Nomad Cursor** Quick Settings tile from the in-app prompt or Android's tile editor. It toggles the same cursor service as the main screen. If setup is incomplete, it opens the app.
 
-Hold **Volume Up + Volume Down** together for one second to stop cursor mode. Accessibility interception is removed and the UHID mouse is stopped on the same recovery path. Cursor mode is not automatically started after reboot.
+Cursor mode stays enabled until explicitly disabled, an input/runtime failure requires safe shutdown, or the emergency gesture is used. Hold **Volume Up + Volume Down** together for one second to stop cursor mode. Accessibility interception is removed and the UHID mouse is stopped on the same recovery path. Cursor mode is not automatically started after reboot.
 
 Cursor and scroll sensitivity are adjustable on the main screen and persist across app restarts. Gestures: one finger moves; tap clicks; double-tap double-clicks; hold and move drags; two-finger tap right-clicks; two-finger movement scrolls.
-
-## Recovery validation status
-
-The current build still has the previous 30-second active-session limit and privileged watchdog. The requested removal is gated on validating that the volume-button emergency disable works independently of the main activity. No Galaxy S25 is attached to this build environment, so that device validation has not been performed; the timeout is intentionally retained rather than treating source inspection as a successful device test.
 
 ## Technical notes
 

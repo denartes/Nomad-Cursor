@@ -42,7 +42,7 @@ class MotionObservationService : AccessibilityService() {
                     }
                     DiagnosticLog.add(this, "Independent volume-key recovery terminated the privileged cursor input process.")
                 }.onFailure {
-                    DiagnosticLog.add(this, "Independent volume-key recovery could not reach ADB; the capture watchdog remains active: ${DiagnosticLog.throwable(it)}")
+                    DiagnosticLog.add(this, "Independent volume-key recovery could not reach ADB; privileged process cleanup could not be confirmed: ${DiagnosticLog.throwable(it)}")
                 }
             }, "nomad-cursor-hardware-emergency-stop").apply {
                 isDaemon = true

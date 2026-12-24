@@ -30,14 +30,9 @@ class UhidBridge(
     private val pendingY = AtomicLong()
     @Volatile var ready = false
         private set
-    @Volatile var captureReady = false
-        private set
-    @Volatile private var captureSeconds: Int? = null
-
-    fun start(port: Int, captureSeconds: Int? = null) {
+    fun start(port: Int) {
         if (!starting.compareAndSet(false, true)) return
         if (closed.get()) return
-        this.captureSeconds = captureSeconds?.coerceIn(5, 30)
         connectionExecutor.execute {
             var connectedSession: WadbSession? = null
             var openedTerminal: WadbTerminal? = null
@@ -83,50 +78,14 @@ class UhidBridge(
                                 when (UhidShellOutput.classify(outputLine)) {
                                     UhidShellEvent.READY -> {
                                         ready = true
-                                        this.captureSeconds?.let { seconds ->
-                                            runCatching {
-                                                commandExecutor.execute capture@{
-                                                    runCatching {
-                                                        if (closed.get() || terminal !== opened) return@capture
-                                                        launchCaptureLock.withLock {
-                                                            if (closed.get() || terminal !== opened) return@capture
-                                                            opened.sendLine("ARM_TIMEOUT $seconds")
-                                                        }
-                                                    }.onFailure {
-                                                        if (!closed.get() && session === connected) {
-                                                            onDiagnostic("Could not arm privileged cursor watchdog: ${DiagnosticLog.throwable(it)}")
-                                                            onCaptureState(false, it.message)
-                                                        }
-                                                    }
-                                                }
-                                            }.onFailure {
-                                                if (!closed.get()) {
-                                                    onDiagnostic("Could not schedule the privileged cursor watchdog: ${DiagnosticLog.throwable(it)}")
-                                                    onCaptureState(false, it.message)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    UhidShellEvent.CURSOR_TIMER_ARMED -> {
-                                        captureReady = true
                                         onCaptureState(true, null)
-                                    }
-                                    UhidShellEvent.CURSOR_TIMER_ERROR -> {
-                                        captureReady = false
-                                        onCaptureState(false, "Privileged cursor watchdog setup failed: ${outputLine.substringAfter("CURSOR_TIMER_ERROR|").take(1000)}")
-                                    }
-                                    UhidShellEvent.CURSOR_WATCHDOG_EXPIRED -> {
-                                        captureReady = false
-                                        onCaptureState(false, "Privileged cursor watchdog expired.")
                                     }
                                     UhidShellEvent.ERROR -> {
                                         ready = false
-                                        captureReady = false
                                         onCaptureState(false, "UHID initialization or processing failed: ${outputLine.substringAfter("UHID_ERROR|").take(1000)}")
                                     }
                                     UhidShellEvent.STOPPED -> {
                                         ready = false
-                                        captureReady = false
                                     }
                                     UhidShellEvent.PROCESS_EXIT -> {
                                         val status = outputLine.substringAfter(':').trim().toIntOrNull()
@@ -145,10 +104,9 @@ class UhidBridge(
                         }
                     }
                     ready = false
-                    captureReady = false
                     if (!closed.get()) {
                         onDiagnostic(endDetail)
-                        if (this.captureSeconds != null) onCaptureState(false, endDetail)
+                        onCaptureState(false, endDetail)
                     }
                     synchronized(lifecycleLock) {
                         if (terminal === opened) {
@@ -174,12 +132,11 @@ class UhidBridge(
                 onDiagnostic("Sent privileged UHID launch command; awaiting process readiness.")
             } catch (failure: Throwable) {
                 if (!closed.get() && (!readerStarted || session === connectedSession)) {
-                    if (this.captureSeconds != null) onCaptureState(false, DiagnosticLog.throwable(failure))
+                    onCaptureState(false, DiagnosticLog.throwable(failure))
                     onDiagnostic("Could not start UHID service: ${DiagnosticLog.throwable(failure)}")
                 }
                 if (!readerStarted) {
                     ready = false
-                    captureReady = false
                     synchronized(lifecycleLock) {
                         if (terminal === openedTerminal) terminal = null
                         if (session === connectedSession) session = null
@@ -258,11 +215,10 @@ class UhidBridge(
         runCatching { opened?.close() }
         runCatching { connected?.close() }
         if (!noLaunchOrCaptureInFlight) {
-            onDiagnostic("Closed ADB transport during an in-flight launch or capture write; privileged watchdogs remain active.")
+            onDiagnostic("Closed ADB transport during an in-flight launch or capture write; privileged process cleanup could not be confirmed.")
         }
         ready = false
-        captureReady = false
-        if (captureSeconds != null) onCaptureState(false, "Cursor mode stopped.")
+        onCaptureState(false, "Cursor mode stopped.")
         starting.set(false)
         connectionExecutor.shutdownNow()
         commandExecutor.shutdownNow()

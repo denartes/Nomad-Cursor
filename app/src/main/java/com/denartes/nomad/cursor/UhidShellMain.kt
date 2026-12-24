@@ -4,17 +4,14 @@ package com.denartes.nomad.cursor
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.system.exitProcess
 
 /**
  * Privileged app_process entry point. The paired ADB shell runs this process so it can access
- * /dev/uhid. The process has a hard lifetime limit and destroys the UHID device on every exit.
+ * /dev/uhid. It destroys the UHID device on every exit.
  */
 object UhidShellMain {
     private const val DEVICE_NAME = "Nomad Cursor Experimental Mouse"
-    private const val MAX_RUNTIME_MS = 120_000L
     private val descriptor = byteArrayOf(
         0x05, 0x01, 0x09, 0x02, 0xa1.toByte(), 0x01, 0x09, 0x01, 0xa1.toByte(), 0x00,
         0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95.toByte(), 0x03,
@@ -28,29 +25,10 @@ object UhidShellMain {
     fun main(args: Array<String>) {
         var device: RandomAccessFile? = null
         val buttons = AtomicInteger()
-        val cleaned = AtomicBoolean(false)
-        var watchdog: Thread? = null
         try {
             val activeDevice = RandomAccessFile("/dev/uhid", "rw")
             device = activeDevice
             activeDevice.write(createEvent())
-            watchdog = Thread({
-                Thread.sleep(MAX_RUNTIME_MS)
-                if (cleaned.compareAndSet(false, true)) {
-                    System.err.println("UHID_WATCHDOG_EXPIRED")
-                    runCatching {
-                        synchronized(activeDevice) {
-                            send(activeDevice, 0, 0, 0, 0)
-                            activeDevice.write(ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(1).array())
-                            activeDevice.close()
-                        }
-                    }.onFailure { System.err.println("UHID_WATCHDOG_CLEANUP_ERROR|${it.stackTraceToString()}") }
-                    exitProcess(0)
-                }
-            }, "nomad-cursor-uhid-watchdog").apply {
-                isDaemon = true
-                start()
-            }
             var recognized: android.view.InputDevice? = null
             runCatching {
                 for (attempt in 0 until 20) {
@@ -73,7 +51,7 @@ object UhidShellMain {
             println("UHID_READY|display-routing-is-firmware-managed|pid=${android.os.Process.myPid()}")
             System.out.flush()
             val reader = System.`in`.bufferedReader()
-            while (!cleaned.get()) {
+            while (true) {
                 val line = reader.readLine() ?: break
                 val fields = line.trim().split(Regex("\\s+"))
                 when (fields.firstOrNull()?.uppercase()) {
@@ -97,35 +75,6 @@ object UhidShellMain {
                         require(fields.size == 2)
                         send(activeDevice, 0, 0, fields[1].toInt().coerceIn(-127, 127), buttons.get())
                     }
-                    "ARM_TIMEOUT" -> {
-                        try {
-                            require(fields.size == 2) { "ARM_TIMEOUT expects one duration." }
-                            val seconds = fields[1].toInt().coerceIn(5, 30)
-                            Thread({
-                                Thread.sleep(seconds * 1000L)
-                                if (cleaned.compareAndSet(false, true)) {
-                                    System.err.println("CURSOR_WATCHDOG_EXPIRED")
-                                    System.err.flush()
-                                    runCatching {
-                                        synchronized(activeDevice) {
-                                            send(activeDevice, 0, 0, 0, 0)
-                                            activeDevice.write(ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(1).array())
-                                            activeDevice.close()
-                                        }
-                                    }.onFailure { System.err.println("UHID_WATCHDOG_CLEANUP_ERROR|${it.stackTraceToString()}") }
-                                    exitProcess(0)
-                                }
-                            }, "nomad-cursor-capture-watchdog").apply {
-                                isDaemon = true
-                                start()
-                            }
-                            println("CURSOR_TIMER_ARMED|seconds=$seconds")
-                            System.out.flush()
-                        } catch (failure: Throwable) {
-                            System.err.println("CURSOR_TIMER_ERROR|${failure.stackTraceToString()}")
-                            System.err.flush()
-                        }
-                    }
                     "STOP" -> break
                     else -> error("Unsupported UHID operation.")
                 }
@@ -133,18 +82,15 @@ object UhidShellMain {
         } catch (failure: Throwable) {
             System.err.println("UHID_ERROR|${failure.stackTraceToString()}")
         } finally {
-            if (cleaned.compareAndSet(false, true)) {
-                watchdog?.interrupt()
-                runCatching {
-                    device?.let {
-                        synchronized(it) {
-                            send(it, 0, 0, 0, 0)
-                            it.write(ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(1).array())
-                            it.close()
-                        }
+            runCatching {
+                device?.let {
+                    synchronized(it) {
+                        send(it, 0, 0, 0, 0)
+                        it.write(ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(1).array())
+                        it.close()
                     }
-                }.onFailure { System.err.println("UHID_CLEANUP_ERROR|${it.stackTraceToString()}") }
-            }
+                }
+            }.onFailure { System.err.println("UHID_CLEANUP_ERROR|${it.stackTraceToString()}") }
             println("UHID_STOPPED")
             System.out.flush()
         }
