@@ -191,7 +191,7 @@ class DeveloperDiagnosticsActivity : Activity() {
                                 .getDisplay(android.view.Display.DEFAULT_DISPLAY)
                             appendLine("Primary display=${display?.displayId} size=${display?.mode?.physicalWidth}x${display?.mode?.physicalHeight}")
                         }.onFailure { appendLine("Primary display probe failed: ${DiagnosticLog.throwable(it)}") }
-                        appendLine("Enabled Nomad accessibility service=${isAccessibilityEnabled()}")
+                        appendLine("Nomad Cursor recovery status=${RecoveryReadiness.check(this@DeveloperDiagnosticsActivity, logFailure = true)}")
                         appendLine("WADB supported=${connection.isSupported}")
                         runCatching {
                             appendLine(
@@ -259,13 +259,6 @@ class DeveloperDiagnosticsActivity : Activity() {
                 }
             }
             .show()
-    }
-
-    private fun isAccessibilityEnabled(): Boolean {
-        val manager = getSystemService(ACCESSIBILITY_SERVICE) as android.view.accessibility.AccessibilityManager
-        val expected = "$packageName/${MotionObservationService::class.java.name}"
-        return manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-            .any { it.id == expected }
     }
 
     private fun refreshDiagnostics() {

@@ -32,7 +32,7 @@
         <service
             android:name=".MotionObservationService"
             android:exported="true"
-            android:label="Nomad Cursor motion diagnostics"
+            android:label="Nomad Cursor recovery"
             android:process=":recovery"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -42,6 +42,11 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_service" />
         </service>
+        <provider
+            android:name=".RecoveryStatusProvider"
+            android:authorities="${applicationId}.recovery-status"
+            android:exported="false"
+            android:process=":recovery" />
         <service
             android:name=".CursorTileService"
             android:exported="true"

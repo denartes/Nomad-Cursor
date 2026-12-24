@@ -20,6 +20,15 @@ class CursorModeService : Service() {
     private var bridge: UhidBridge? = null
     private var startWatchdog: Runnable? = null
     private var activeWatchdog: Runnable? = null
+    private val recoveryWatchdog = object : Runnable {
+        override fun run() {
+            if (RecoveryReadiness.check(this@CursorModeService, logFailure = true) != RecoveryStatus.READY) {
+                stopMode("Cursor test stopped: recovery service is no longer ready.")
+            } else {
+                handler.postDelayed(this, 1_000L)
+            }
+        }
+    }
     private var stopping = false
     private val emergencyWorker = Executors.newSingleThreadExecutor()
 
@@ -51,6 +60,11 @@ class CursorModeService : Service() {
 
     private fun startMode(intent: Intent) {
         if (bridge != null) return
+        if (RecoveryReadiness.check(this, logFailure = true) != RecoveryStatus.READY) {
+            DiagnosticLog.add(this, "Cursor test refused: recovery service is not ready.")
+            stopSelf()
+            return
+        }
         val port = intent.getIntExtra(EXTRA_PORT, -1)
         val seconds = intent.getIntExtra(EXTRA_SECONDS, 30).coerceIn(5, 30)
         if (port !in 1..65535) {
@@ -73,6 +87,7 @@ class CursorModeService : Service() {
             return
         }
         startForegroundCompat(notification("Starting 30-second system cursor test…"))
+        handler.postDelayed(recoveryWatchdog, 1_000L)
         startWatchdog = Runnable { stopMode("Cursor test did not initialize before its watchdog expired.") }
             .also { handler.postDelayed(it, START_TIMEOUT_MS) }
         bridge = UhidBridge(
@@ -107,6 +122,7 @@ class CursorModeService : Service() {
         stopping = true
         startWatchdog?.let(handler::removeCallbacks)
         activeWatchdog?.let(handler::removeCallbacks)
+        handler.removeCallbacks(recoveryWatchdog)
         startWatchdog = null
         activeWatchdog = null
         val oldBridge = bridge
@@ -179,6 +195,7 @@ class CursorModeService : Service() {
     override fun onDestroy() {
         startWatchdog?.let(handler::removeCallbacks)
         activeWatchdog?.let(handler::removeCallbacks)
+        handler.removeCallbacks(recoveryWatchdog)
         bridge?.close()
         bridge = null
         getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()

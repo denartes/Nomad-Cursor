@@ -664,10 +664,17 @@ class MainActivity : Activity() {
             startService(Intent(this, CursorModeService::class.java).setAction(CursorModeService.ACTION_STOP))
             return
         }
-        if (!isRecoveryShortcutEnabled()) {
-            showToast("Enable Nomad Cursor recovery in Accessibility settings before starting the timed test.")
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            return
+        when (RecoveryReadiness.check(this, logFailure = true)) {
+            RecoveryStatus.DISABLED -> {
+                showToast("Enable Nomad Cursor recovery in Accessibility settings before starting the timed test.")
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                return
+            }
+            RecoveryStatus.CONNECTING, RecoveryStatus.UNAVAILABLE -> {
+                showToast("Nomad Cursor recovery is not ready. Check diagnostics and try again.")
+                return
+            }
+            RecoveryStatus.READY -> Unit
         }
         val port = connectionPort
         if (!connection.hasIdentity || port == null) {
@@ -706,15 +713,16 @@ class MainActivity : Activity() {
             !(deadline > 0 && android.os.SystemClock.elapsedRealtime() >= deadline)
         cursorButton.text = if (stillActive) "Disable Cursor" else "Enable Cursor (30-second test)"
         cursorButton.isEnabled = true
-        cursorExplanation.text = if (isRecoveryShortcutEnabled()) {
-            "Experimental system-wide capture · stops automatically after 30 seconds. Emergency stop: hold Volume Up and Volume Down together for one second."
-        } else {
-            "Enable Nomad Cursor recovery in Accessibility settings before starting. Emergency stop: hold Volume Up and Volume Down together for one second."
+        cursorExplanation.text = when (RecoveryReadiness.check(this)) {
+            RecoveryStatus.READY ->
+                "Experimental system-wide capture · stops automatically after 30 seconds. Emergency stop: hold Volume Up and Volume Down together for one second."
+            RecoveryStatus.DISABLED ->
+                "Enable Nomad Cursor recovery in Accessibility settings before starting. Emergency stop: hold Volume Up and Volume Down together for one second."
+            RecoveryStatus.CONNECTING ->
+                "Nomad Cursor recovery is enabled but not ready. Check diagnostics before starting."
+            RecoveryStatus.UNAVAILABLE ->
+                "Could not check Nomad Cursor recovery. Check diagnostics before starting."
         }
-    }
-
-    private fun isRecoveryShortcutEnabled(): Boolean {
-        return MotionObservationService.isRecoveryEnabled(this)
     }
 
     private fun setConnectionStatus(text: String) {

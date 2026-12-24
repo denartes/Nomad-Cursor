@@ -7,6 +7,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.provider.Settings
 import android.app.NotificationManager
+import android.widget.Toast
 
 class CursorTileService : TileService() {
     override fun onStartListening() {
@@ -15,7 +16,7 @@ class CursorTileService : TileService() {
         val active = modeActive()
         val port = mode.getInt(CursorModeService.KEY_PORT, 0)
         val canStart = hasIdentity() && port in 1..65535 &&
-            MotionObservationService.isRecoveryEnabled(this) && notificationsAllowed()
+            RecoveryReadiness.check(this) == RecoveryStatus.READY && notificationsAllowed()
         qsTile?.apply {
             state = when {
                 active -> Tile.STATE_ACTIVE
@@ -46,9 +47,16 @@ class CursorTileService : TileService() {
             openSettings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
             return
         }
-        if (!MotionObservationService.isRecoveryEnabled(this)) {
-            openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            return
+        when (RecoveryReadiness.check(this, logFailure = true)) {
+            RecoveryStatus.DISABLED -> {
+                openSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                return
+            }
+            RecoveryStatus.CONNECTING, RecoveryStatus.UNAVAILABLE -> {
+                Toast.makeText(this, "Nomad Cursor recovery is not ready. Check diagnostics.", Toast.LENGTH_LONG).show()
+                return
+            }
+            RecoveryStatus.READY -> Unit
         }
         if (!notificationsAllowed()) {
             openSettings(Settings.ACTION_APP_NOTIFICATION_SETTINGS, appNotifications = true)

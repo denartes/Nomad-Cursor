@@ -84,7 +84,22 @@ class MotionObservationService : AccessibilityService() {
             savedPrefs.edit().putLong(KEY_DEADLINE, 0).apply()
             updateSources(0)
         }
+        val info = serviceInfo
+        keyFiltering = info != null &&
+            info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS != 0 &&
+            info.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS != 0
+        connected = true
+        if (!keyFiltering) {
+            DiagnosticLog.add(this, "Recovery key filtering unavailable: serviceInfo=${info != null}, capabilities=${info?.capabilities}, flags=${info?.flags}.")
+        }
         DiagnosticLog.add(this, "Accessibility service connected; API=${android.os.Build.VERSION.SDK_INT}. Motion observation does not consume events.")
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        connected = false
+        keyFiltering = false
+        DiagnosticLog.add(this, "Recovery accessibility service disconnected.")
+        return super.onUnbind(intent)
     }
 
     override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
@@ -145,6 +160,8 @@ class MotionObservationService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        connected = false
+        keyFiltering = false
         emergencyHandler.removeCallbacks(emergencyStop)
         if (::watchdog.isInitialized) watchdog.removeCallbacks(stopWatchdog)
         if (watchdogThread.isAlive) watchdogThread.quitSafely()
@@ -174,6 +191,8 @@ class MotionObservationService : AccessibilityService() {
     }
 
     companion object {
+        @Volatile internal var connected = false
+        @Volatile internal var keyFiltering = false
         const val PREFS = "cursor_experiment"
         const val KEY_DEADLINE = "observation_deadline"
         const val KEY_BOOT_COUNT = "observation_boot_count"
@@ -185,26 +204,14 @@ class MotionObservationService : AccessibilityService() {
                 .putLong(KEY_DEADLINE, until)
                 .putInt(KEY_BOOT_COUNT, bootCount(context))
                 .apply()
-            val enabled = runCatching {
-                val manager = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE) as android.view.accessibility.AccessibilityManager
-                val expected = "${context.packageName}/${MotionObservationService::class.java.name}"
-                manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-                    .any { it.id == expected }
-            }.getOrDefault(false)
+            val enabled = RecoveryReadiness.check(context, logFailure = true) == RecoveryStatus.READY
             if (enabled) runCatching {
                 context.startService(android.content.Intent(context, MotionObservationService::class.java).setAction(ACTION_START))
             }.onFailure { DiagnosticLog.add(context, "Could not start timed observation service: ${DiagnosticLog.throwable(it)}") }
-            DiagnosticLog.add(context, "Observation requested until $until; ensure Nomad Cursor diagnostics accessibility service is enabled.")
+            DiagnosticLog.add(context, "Observation requested until $until; ensure Nomad Cursor recovery is enabled.")
         }
         fun bootCount(context: android.content.Context): Int =
             runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
-        fun isRecoveryEnabled(context: android.content.Context): Boolean = runCatching {
-            val manager = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
-                as android.view.accessibility.AccessibilityManager
-            val expected = "${context.packageName}/${MotionObservationService::class.java.name}"
-            manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-                .any { it.id == expected }
-        }.getOrDefault(false)
         fun stop(context: android.content.Context) {
             context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putLong(KEY_DEADLINE, 0).apply()
             runCatching {
