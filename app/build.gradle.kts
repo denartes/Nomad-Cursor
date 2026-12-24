@@ -5,10 +5,9 @@ plugins {
 val hiddenApiStubsClasses = layout.buildDirectory.dir("intermediates/hidden-api-stubs/classes")
 val compileHiddenApiStubs = tasks.register<JavaCompile>("compileHiddenApiStubs") {
     source(fileTree("src/hiddenApi/java"))
-    classpath = files(android.bootClasspath)
+    classpath = files(androidComponents.sdkComponents.bootClasspath)
     destinationDirectory.set(hiddenApiStubsClasses)
-    options.sourceCompatibility = "17"
-    options.targetCompatibility = "17"
+    options.release.set(17)
 }
 val hiddenApiStubsJar = tasks.register<Jar>("hiddenApiStubsJar") {
     dependsOn(compileHiddenApiStubs)
