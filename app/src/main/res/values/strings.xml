@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Nomad Cursor</string>
+    <string name="accessibility_description">Routes touchscreen gestures to the native cursor and provides the independent Volume Up + Volume Down emergency disable.</string>
+</resources>

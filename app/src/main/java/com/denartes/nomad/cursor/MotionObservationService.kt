@@ -1,0 +1,232 @@
+package com.denartes.nomad.cursor
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.os.Handler
+import android.os.HandlerThread
+import android.provider.Settings
+import android.view.KeyEvent
+import android.view.InputDevice
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityEvent
+import com.trinadhthatakula.wadb.Wadb
+
+class MotionObservationService : AccessibilityService() {
+    private val mainHandler = Handler(android.os.Looper.getMainLooper())
+    private val touchThread = HandlerThread("nomad-cursor-accessibility-touch").apply { start() }
+    private val touchHandler = Handler(touchThread.looper)
+    @Volatile private var cursorCaptureEnabled = false
+    private var gestureProcessor: TouchGestureProcessor? = null
+    private val emergencyHandler = Handler(android.os.Looper.getMainLooper())
+    private val emergencyChord = VolumeKeyChord(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN)
+    private val emergencyStop = Runnable {
+        if (emergencyChord.isActive) {
+            DiagnosticLog.add(this, "Emergency hardware shortcut activated; stopping cursor mode.")
+            runCatching {
+                disableCursorCapture("Emergency hardware stop.")
+                CursorModeService.requestStop(this)
+            }.onFailure { DiagnosticLog.add(this, "Emergency stop request failed: ${DiagnosticLog.throwable(it)}") }
+            val port = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
+                .getInt(CursorModeService.KEY_PORT, 0)
+            if (port in 1..65535) Thread({
+                runCatching {
+                    AdbPrivilegedConnection.requireUsableIdentity(this)
+                    Wadb.connect(port, identityName = AdbPrivilegedConnection.IDENTITY).use { session ->
+                        check(session.shell("id -u").stdout.trim() == "2000") {
+                            "Wireless debugging did not provide the Android shell identity."
+                        }
+                        session.shell(
+                            "for p in $(pgrep -f '[c]om.denartes.nomad.cursor.UhidShellMain'); do kill \"\$p\"; done"
+                        )
+                    }
+                    DiagnosticLog.add(this, "Independent volume-key recovery terminated the privileged cursor input process.")
+                }.onFailure {
+                    DiagnosticLog.add(this, "Independent volume-key recovery could not reach ADB; privileged process cleanup could not be confirmed: ${DiagnosticLog.throwable(it)}")
+                }
+            }, "nomad-cursor-hardware-emergency-stop").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        updateSources(0)
+        val info = serviceInfo
+        keyFiltering = info != null &&
+            info.capabilities and AccessibilityServiceInfo.CAPABILITY_CAN_REQUEST_FILTER_KEY_EVENTS != 0 &&
+            info.flags and AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS != 0
+        connected = true
+        if (!keyFiltering) {
+            DiagnosticLog.add(this, "Recovery key filtering unavailable: serviceInfo=${info != null}, capabilities=${info?.capabilities}, flags=${info?.flags}.")
+        }
+        DiagnosticLog.add(this, "Recovery accessibility service connected; API=${android.os.Build.VERSION.SDK_INT}; touchscreen capture is inactive.")
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        disableCursorCapture("Recovery accessibility service disconnected.")
+        connected = false
+        keyFiltering = false
+        DiagnosticLog.add(this, "Recovery accessibility service disconnected.")
+        return super.onUnbind(intent)
+    }
+
+    override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "STOP") {
+            val wasCapturing = cursorCaptureEnabled
+            disableCursorCapture("Recovery service stop requested.")
+            if (wasCapturing) {
+                CursorModeService.requestStop(this)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onMotionEvent(event: MotionEvent) {
+        if (!cursorCaptureEnabled || !TouchEventSource.isPhysicalTouchscreen(event.source)) return
+        val copy = MotionEvent.obtain(event)
+        if (!touchHandler.post {
+                try {
+                    if (cursorCaptureEnabled) gestureProcessor?.accept(copy)
+                } catch (failure: Throwable) {
+                    DiagnosticLog.add(this, "Accessibility gesture processing failed after UHID initialization: ${DiagnosticLog.throwable(failure)}")
+                    mainHandler.post {
+                        disableCursorCapture("Gesture processing failed.")
+                        CursorModeService.requestStop(this)
+                    }
+                } finally {
+                    copy.recycle()
+                }
+            }
+        ) copy.recycle()
+    }
+
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return false
+        }
+        val wasLatched = emergencyChord.isActive
+        val isLatched = emergencyChord.update(event.keyCode, event.action == KeyEvent.ACTION_DOWN)
+        if (isLatched && !wasLatched) {
+            emergencyHandler.removeCallbacks(emergencyStop)
+            emergencyHandler.postDelayed(emergencyStop, EMERGENCY_HOLD_MS)
+        }
+        if (!isLatched && wasLatched) {
+            emergencyHandler.removeCallbacks(emergencyStop)
+        }
+        return wasLatched || isLatched
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onInterrupt() {
+        DiagnosticLog.add(this, "Accessibility service interrupted.")
+        disableCursorCapture("Accessibility service interrupted.")
+        CursorModeService.requestStop(this)
+    }
+
+    override fun onDestroy() {
+        connected = false
+        keyFiltering = false
+        disableCursorCapture("Recovery accessibility service destroyed.")
+        if (instance === this) instance = null
+        emergencyHandler.removeCallbacks(emergencyStop)
+        touchHandler.removeCallbacksAndMessages(null)
+        touchThread.quitSafely()
+        super.onDestroy()
+    }
+
+    private fun updateSources(sources: Int): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 34) {
+            DiagnosticLog.add(this, "Accessibility motion source API unavailable before Android 14 (API 34).")
+            return false
+        }
+        return runCatching {
+            val info = serviceInfo ?: AccessibilityServiceInfo()
+            info.flags = info.flags or AccessibilityServiceInfo.FLAG_SEND_MOTION_EVENTS
+            info.setMotionEventSources(sources)
+            serviceInfo = info
+            true
+        }.onFailure { DiagnosticLog.add(this, "setMotionEventSources(0x${sources.toString(16)}) failed: ${DiagnosticLog.throwable(it)}") }
+            .getOrDefault(false)
+    }
+
+    private fun enableCursorCapture(onComplete: (Result<Unit>) -> Unit) {
+        if (!connected || !keyFiltering) {
+            onComplete(Result.failure(IllegalStateException("Accessibility recovery service is not connected with key filtering enabled.")))
+            return
+        }
+        val pointerSettings = getSharedPreferences(PointerSettings.PREFERENCES, MODE_PRIVATE)
+        val processor = TouchGestureProcessor(
+            pointerSettings.getFloat(PointerSettings.POINTER_SENSITIVITY, 1f),
+            pointerSettings.getFloat(PointerSettings.SCROLL_SENSITIVITY, 1f),
+            touchHandler,
+            UhidBridge::performActive
+        )
+        val previousProcessor = gestureProcessor
+        gestureProcessor = processor
+        previousProcessor?.let { touchHandler.post { it.close() } }
+        cursorCaptureEnabled = true
+        if (!updateSources(InputDevice.SOURCE_TOUCHSCREEN)) {
+            cursorCaptureEnabled = false
+            gestureProcessor = null
+            updateSources(0)
+            touchHandler.post { processor.close() }
+            onComplete(Result.failure(IllegalStateException("Android refused touchscreen-source capture.")))
+            return
+        }
+        DiagnosticLog.add(this, "Accessibility touchscreen-source interception enabled; mouse source is not requested.")
+        onComplete(Result.success(Unit))
+    }
+
+    private fun disableCursorCapture(reason: String) {
+        cursorCaptureEnabled = false
+        updateSources(0)
+        val processor = gestureProcessor
+        gestureProcessor = null
+        processor?.let { touchHandler.post { it.close() } }
+        if (CursorModeService.runtimeActive) {
+            CursorModeService.runtimeActive = false
+            CursorTileService.refresh(this)
+        }
+        DiagnosticLog.add(this, "Accessibility touchscreen interception disabled: $reason")
+    }
+
+    companion object {
+        @Volatile private var instance: MotionObservationService? = null
+        @Volatile internal var connected = false
+        @Volatile internal var keyFiltering = false
+        private const val EMERGENCY_HOLD_MS = 1_000L
+        fun activateCursorCapture(onComplete: (Result<Unit>) -> Unit) {
+            val service = instance
+            if (service == null) {
+                onComplete(Result.failure(IllegalStateException("Recovery accessibility service is unavailable.")))
+                return
+            }
+            service.mainHandler.post {
+                try {
+                    service.enableCursorCapture(onComplete)
+                } catch (failure: Throwable) {
+                    DiagnosticLog.add(service, "Accessibility input capture activation failed after UHID initialization: ${DiagnosticLog.throwable(failure)}")
+                    service.disableCursorCapture("Accessibility capture activation failed.")
+                    onComplete(Result.failure(failure))
+                }
+            }
+        }
+        fun deactivateCursorCapture(reason: String) {
+            val service = instance ?: return
+            if (android.os.Looper.myLooper() == service.mainHandler.looper) {
+                service.disableCursorCapture(reason)
+            } else {
+                service.mainHandler.post { service.disableCursorCapture(reason) }
+            }
+        }
+        fun bootCount(context: android.content.Context): Int =
+            runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
+    }
+}
