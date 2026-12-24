@@ -8,26 +8,34 @@ import android.os.Bundle
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
-import com.trinadhthatakula.wadb.Wadb
 
 class TrackpadActivity : Activity() {
-    private var discovery: java.io.Closeable? = null
+    private lateinit var connection: AdbPrivilegedConnection
     private var bridge: UhidBridge? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(TrackpadSurface())
         bridge = UhidBridge(this, onDiagnostic = { message -> DiagnosticLog.add(this, message) })
-        runCatching {
-            discovery = Wadb.discoverConnectionPort(this, { port ->
-                if (port != null && bridge?.ready != true) bridge?.start(port)
-            }, { failure -> DiagnosticLog.add(this, "Trackpad test mDNS discovery failed: ${DiagnosticLog.throwable(failure)}") })
-        }.onFailure { DiagnosticLog.add(this, "Trackpad test could not start discovery: ${DiagnosticLog.throwable(it)}") }
+        connection = AdbPrivilegedConnection(this) { message ->
+            if (message == "CONNECTION_ENDPOINT") {
+                connection.connectionPort?.let { port ->
+                    connection.connectAsync { result ->
+                        result.onSuccess {
+                            if (bridge?.ready != true) bridge?.start(port)
+                        }.onFailure {
+                            DiagnosticLog.add(this, "Trackpad test ADB connection failed: ${FailureDetails.describe("Trackpad test", it)}")
+                        }
+                    }
+                }
+            }
+        }
+        connection.startDiscovery()
         DiagnosticLog.add(this, "Trackpad gesture test opened; UHID initialization is being attempted.")
     }
 
     override fun onDestroy() {
-        runCatching { discovery?.close() }
+        connection.close()
         bridge?.close()
         super.onDestroy()
     }

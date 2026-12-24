@@ -7,7 +7,6 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.provider.Settings
 import android.app.NotificationManager
-import com.trinadhthatakula.wadb.Wadb
 
 class CursorTileService : TileService() {
     override fun onStartListening() {
@@ -80,7 +79,8 @@ class CursorTileService : TileService() {
         return !stale
     }
 
-    private fun hasIdentity() = runCatching { Wadb.hasIdentity(IDENTITY) }.getOrDefault(false)
+    private fun hasIdentity() = AdbPrivilegedConnection.hasIdentity(this) &&
+        AdbPrivilegedConnection.pairingEvidence(this).canAttemptConnection
 
     private fun stopExperiments() {
         MotionObservationService.stop(this)
@@ -89,7 +89,11 @@ class CursorTileService : TileService() {
             .getInt(CursorModeService.KEY_PORT, 0)
         if (port > 0) Thread({
             runCatching {
-                Wadb.connect(port, identityName = IDENTITY).use { session ->
+                AdbPrivilegedConnection.requireUsableIdentity(this)
+                com.trinadhthatakula.wadb.Wadb.connect(
+                    port,
+                    identityName = AdbPrivilegedConnection.IDENTITY
+                ).use { session ->
                     val uid = session.shell("id -u").stdout.trim()
                     check(uid == "2000") { "Expected shell UID 2000, got $uid." }
                     session.shell("for p in $(pgrep -f '[c]om.denartes.nomad.cursor.UhidShellMain'); do kill \"\$p\"; done")
@@ -141,7 +145,4 @@ class CursorTileService : TileService() {
         }
     }
 
-    companion object {
-        private const val IDENTITY = "nomad-cursor"
-    }
 }

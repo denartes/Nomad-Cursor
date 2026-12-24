@@ -39,8 +39,12 @@ class UhidBridge(
         this.captureSeconds = captureSeconds?.coerceIn(5, 30)
         connectionExecutor.execute {
             try {
-                val connected = Wadb.connect(port, identityName = IDENTITY)
+                val identityFingerprint = AdbPrivilegedConnection.requireUsableIdentity(appContext)
+                val connected = Wadb.connect(port, identityName = AdbPrivilegedConnection.IDENTITY)
                 session = connected
+                check(identityFingerprint == AdbPrivilegedConnection.requireUsableIdentity(appContext)) {
+                    "The local ADB identity changed during connection."
+                }
                 val shellUid = connected.shell("id -u").stdout.trim()
                 check(shellUid == "2000") { "Expected paired Android shell UID 2000, got $shellUid." }
                 val opened = connected.openTerminal()
@@ -217,6 +221,5 @@ class UhidBridge(
     companion object {
         const val PREFS = "uhid_experiment"
         const val KEY_ACTIVE_UNTIL = "active_until"
-        private const val IDENTITY = "nomad-cursor"
     }
 }

@@ -10,12 +10,15 @@ Cursor adapts the report backend for display 0 and obtains active display dimens
 Copyright 2026 Nomad DEX contributors, Apache License 2.0.
 Source: https://github.com/denartes/Nomad-DEX
 
-The notification-based Wireless debugging pairing interaction in
-app/src/main/java/com/denartes/nomad/cursor/PairingNotification.kt and
-PairingReplyService.kt is adapted from Nomad DEX, Copyright 2026 Nomad DEX
+The Wireless debugging startup state machine, endpoint selection, pairing
+evidence, notification pairing, reply service and ADB lifecycle in
+app/src/main/java/com/denartes/nomad/cursor/{StartupStateMachine.kt,
+AdbEndpoint.kt,PairingEvidence.kt,PairingNotification.kt,PairingReplyService.kt,
+AdbPrivilegedConnection.kt} are adapted from Nomad DEX sources at
+https://github.com/denartes/Nomad-DEX/commit/3c45660daf1ed8a62a6639f02aeb96185069c6a8.
+Cursor retains a separate WADB identity and uses its cursor-specific shell
+bridge instead of DEX's DeX ShellEntry protocol. Copyright 2026 Nomad DEX
 contributors, licensed under the Apache License, Version 2.0.
-WADB mDNS discovery, persistent identity and authenticated local connection use
-the same library and lifecycle pattern as Nomad DEX's AdbPrivilegedConnection.kt.
 
 The WADB Android library is distributed as an application dependency under the
 Apache License, Version 2.0. Copyright 2026 Trinadh Thatakula. Source:

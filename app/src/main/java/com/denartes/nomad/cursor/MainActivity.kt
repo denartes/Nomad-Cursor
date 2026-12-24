@@ -20,23 +20,21 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
-import com.trinadhthatakula.wadb.Wadb
-import java.io.Closeable
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
-    private val worker = Executors.newSingleThreadExecutor()
     private val uiHandler = Handler(Looper.getMainLooper())
     @Volatile private var activityResumed = false
-    private val connectionCheckRunning = AtomicBoolean(false)
-    private var pairingDiscovery: Closeable? = null
-    private var connectionDiscovery: Closeable? = null
-    @Volatile private var reconnectAttempts = 0
-    @Volatile private var pairingEndpoint: AdbEndpoint? = null
+    private lateinit var connection: AdbPrivilegedConnection
+    private var state = StartupState()
+    private var forcePairing = false
+    private var discoveryStarted = false
+    private var settingsOpenedForCurrentWait = false
+    private var notifiedPairingEndpoint: AdbEndpoint? = null
+    private var connectionAttemptRunning = false
+    private var startupOperationRunning = false
     @Volatile private var connectionPort: Int? = null
-    @Volatile private var checkedPort: Int? = null
     @Volatile private var connectionVerified = false
+    @Volatile private var lastFailure: String? = null
     private lateinit var connectionStatus: TextView
     private lateinit var pairingButton: Button
     private lateinit var cursorButton: Button
@@ -48,44 +46,157 @@ class MainActivity : Activity() {
             uiHandler.postDelayed(this, 750)
         }
     }
+    private val connectionHealthCheck = object : Runnable {
+        override fun run() {
+            if (state.stage == StartupStage.IDLE && connection.hasIdentity &&
+                connection.connectionEndpoint != null && !connectionAttemptRunning
+            ) {
+                connection.connectAsync { result ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        result.onSuccess {
+                            connectionVerified = true
+                            if (state.stage == StartupStage.CONNECTING) {
+                                state = StartupState(StartupStage.IDLE)
+                                uiHandler.removeCallbacks(pollStartup)
+                            }
+                            setConnectionStatus("Connected · Wireless debugging is ready.")
+                        }.onFailure {
+                            connectionVerified = false
+                            setConnectionStatus("Wireless debugging disconnected · reconnecting automatically.")
+                            if (state.stage == StartupStage.IDLE) {
+                                transition(StartupEvent.CONNECTION_LOST)
+                                scheduleStartupPoll()
+                            }
+                        }
+                        updatePairingButton()
+                    }
+                }
+            }
+            uiHandler.postDelayed(this, CONNECTION_HEALTH_INTERVAL_MS)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        restoreState(savedInstanceState)
+        connection = AdbPrivilegedConnection(this) { message ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                when (message) {
+                    "CONNECTION_ENDPOINT_LOST" -> {
+                        connectionPort = null
+                        connectionVerified = false
+                        setConnectionStatus("Wireless debugging connection endpoint is unavailable.")
+                        if (state.stage == StartupStage.IDLE && connection.hasIdentity) {
+                            transition(StartupEvent.CONNECTION_LOST)
+                            scheduleStartupPoll()
+                        }
+                    }
+                    "CONNECTION_ENDPOINT" -> {
+                        val port = connection.connectionPort
+                        connectionPort = port
+                        if (port != null) {
+                            getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE).edit()
+                                .putInt(CursorModeService.KEY_PORT, port)
+                                .apply()
+                            if (connection.hasIdentity && state.stage == StartupStage.IDLE) {
+                                beginStartup()
+                            }
+                        }
+                    }
+                    "PAIRING_ENDPOINT" -> Unit
+                    else -> setConnectionStatus(message)
+                }
+                onDiscoveryUpdate()
+                updatePairingButton()
+            }
+        }
         setContentView(createContent())
+        when (intent?.action) {
+            PairingNotification.ACTION_PAIR -> handlePairingIntent(intent)
+            PairingNotification.ACTION_RESUME -> {
+                setIntent(Intent(this, MainActivity::class.java))
+                if (intent?.getBooleanExtra(EXTRA_PAIRING_SUCCEEDED, false) == true) forcePairing = false
+                beginStartup()
+            }
+            else -> if (intent?.getBooleanExtra(EXTRA_FORCE_PAIRING, false) == true) {
+                beginStartup(forcePairing = true)
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         activityResumed = true
-        startDiscovery()
+        if (state.stage in WAITING_STAGES) evaluateStartup()
+        else if (state.stage == StartupStage.IDLE && connection.hasIdentity && !connectionVerified) beginStartup()
         updatePairingButton()
         updateCursorButton()
         uiHandler.removeCallbacks(refreshUi)
         uiHandler.post(refreshUi)
+        uiHandler.removeCallbacks(connectionHealthCheck)
+        uiHandler.postDelayed(connectionHealthCheck, CONNECTION_HEALTH_INTERVAL_MS)
     }
 
     override fun onPause() {
         activityResumed = false
         uiHandler.removeCallbacks(refreshUi)
-        closeDiscovery()
         super.onPause()
     }
 
     override fun onDestroy() {
-        worker.shutdownNow()
+        if (::connection.isInitialized) connection.close()
         uiHandler.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == NOTIFICATION_PERMISSION_REQUEST) {
-            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) showPairingNotification()
-            else showToast("Allow notifications to enter the pairing code from Android's pairing dialog.")
-        } else if (requestCode == CURSOR_NOTIFICATION_PERMISSION) {
-            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) toggleCursorMode()
-            else showToast("Allow notifications before starting the timed cursor test so its stop action is available.")
+        when (requestCode) {
+            LOCAL_NETWORK_REQUEST -> {
+                if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                    transition(StartupEvent.LOCAL_NETWORK_PERMISSION_GRANTED)
+                    evaluateStartup()
+                } else fail("Local network access is required. Allow it in app settings, then retry.")
+            }
+            NOTIFICATION_PERMISSION_REQUEST -> {
+                if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                    transition(StartupEvent.NOTIFICATION_PERMISSION_GRANTED)
+                    evaluateStartup()
+                } else fail("Notifications are required for Wireless debugging pairing. Allow them, then retry.")
+            }
+            CURSOR_NOTIFICATION_PERMISSION -> {
+                if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) toggleCursorMode()
+                else showToast("Allow notifications before starting the timed cursor test so its stop action is available.")
+            }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        when (intent.action) {
+            PairingNotification.ACTION_PAIR -> handlePairingIntent(intent)
+            PairingNotification.ACTION_RESUME -> {
+                setIntent(Intent(this, MainActivity::class.java))
+                if (intent.getBooleanExtra(EXTRA_PAIRING_SUCCEEDED, false)) forcePairing = false
+                if (state.stage == StartupStage.IDLE || state.stage == StartupStage.FAILED) beginStartup()
+                else evaluateStartup()
+            }
+            else -> if (intent.getBooleanExtra(EXTRA_FORCE_PAIRING, false)) {
+                setIntent(Intent(this, MainActivity::class.java))
+                beginStartup(forcePairing = true)
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(STATE_STAGE, state.stage.name)
+        outState.putString(STATE_FAILED_STAGE, state.failedStage?.name)
+        outState.putBoolean(STATE_FORCE_PAIRING, forcePairing)
+        outState.putString(STATE_LAST_FAILURE, lastFailure)
+        super.onSaveInstanceState(outState)
     }
 
     private fun createContent(): View {
@@ -102,10 +213,7 @@ class MainActivity : Activity() {
         statusPanel.addView(label("WIRELESS DEBUGGING", 12f, R.color.nomad_secondary_text))
         connectionStatus = label("Checking local connection…", 16f, R.color.nomad_text)
         connectionStatus.setOnClickListener {
-            connectionPort?.let { port ->
-                checkedPort = port
-                verifyConnection(port)
-            }
+            if (connection.hasIdentity) beginStartup()
         }
         statusPanel.addView(connectionStatus)
         content.addView(statusPanel, matchWidth())
@@ -114,6 +222,12 @@ class MainActivity : Activity() {
             text = "Pair Wireless debugging"
             isAllCaps = false
             setOnClickListener { onPairAction() }
+            setOnLongClickListener {
+                if (!connection.hasIdentity) return@setOnLongClickListener false
+                showToast("Starting Wireless debugging re-pairing.")
+                beginStartup(forcePairing = true)
+                true
+            }
         }
         content.addView(pairingButton, matchWidth())
         content.addView(space(18))
@@ -181,138 +295,364 @@ class MainActivity : Activity() {
     }
 
     private fun onPairAction() {
-        if (hasIdentity() && connectionVerified) {
+        if (connection.hasIdentity && connectionVerified) {
             startActivity(developerSettingsIntent())
             showToast("Already paired. Keep Wireless debugging enabled to reconnect automatically.")
             return
         }
-        val endpoint = pairingEndpoint
-        if (endpoint == null) {
-            startActivity(developerSettingsIntent())
-            showToast("Enable Wireless debugging and open Android's “Pair device with pairing code” dialog.")
+        beginStartup()
+    }
+
+    private fun restoreState(savedState: Bundle?) {
+        if (savedState == null) return
+        val restored = savedState.getString(STATE_STAGE)?.let {
+            runCatching { StartupStage.valueOf(it) }.getOrNull()
+        } ?: return
+        val failedStage = savedState.getString(STATE_FAILED_STAGE)?.let {
+            runCatching { StartupStage.valueOf(it) }.getOrNull()
+        }
+        state = when (restored) {
+            StartupStage.PAIRING -> StartupStateMachine.transition(
+                StartupState(restored),
+                StartupEvent.PAIRING_FAILED
+            )
+            StartupStage.CONNECTING,
+            StartupStage.STARTING_PRIVILEGED_SERVICE,
+            StartupStage.STARTING_DESKTOP_STREAM,
+            StartupStage.RUNNING,
+            StartupStage.STOPPING -> StartupState(StartupStage.FAILED, restored)
+            else -> StartupState(restored, failedStage)
+        }
+        forcePairing = savedState.getBoolean(STATE_FORCE_PAIRING)
+        lastFailure = savedState.getString(STATE_LAST_FAILURE)
+    }
+
+    private fun beginStartup(forcePairing: Boolean? = null) {
+        if (state.stage != StartupStage.IDLE && state.stage != StartupStage.FAILED) {
+            if (forcePairing == true && !this.forcePairing) {
+                showToast("Wait for the current Wireless debugging setup to finish before re-pairing.")
+                return
+            }
+            evaluateStartup()
             return
         }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (forcePairing != null) this.forcePairing = forcePairing
+        settingsOpenedForCurrentWait = false
+        transition(if (state.stage == StartupStage.FAILED) StartupEvent.RETRY else StartupEvent.START)
+        evaluateStartup()
+    }
+
+    private fun evaluateStartup() {
+        if (!StartupStateMachine.canEvaluateStartup(state.stage, startupOperationRunning)) return
+        if (!com.trinadhthatakula.wadb.Wadb.isSupported()) {
+            fail("Wireless debugging pairing requires Android 12 or later.")
+            return
+        }
+        if (!hasLocalNetworkPermission()) {
+            transition(StartupEvent.LOCAL_NETWORK_PERMISSION_REQUIRED)
+            requestPermissions(arrayOf(LOCAL_NETWORK_PERMISSION), LOCAL_NETWORK_REQUEST)
+            return
+        }
+        if (!hasNotificationPermission()) {
+            transition(StartupEvent.NOTIFICATION_PERMISSION_REQUIRED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION_REQUEST)
-        } else {
-            showPairingNotification()
-        }
-    }
-
-    private fun showPairingNotification() {
-        val endpoint = pairingEndpoint
-        if (endpoint == null) {
-            showToast("Pairing endpoint is no longer available. Reopen Android's pairing dialog.")
             return
         }
-        if (PairingNotification.show(this, endpoint)) {
-            showToast("Enter the six-digit code in the Nomad Cursor notification.")
-        } else {
-            showToast("Enable Nomad Cursor notifications to use notification-based pairing.")
-            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-        }
-    }
-
-    private fun startDiscovery() {
-        closeDiscovery()
-        if (!Wadb.isSupported()) {
-            setConnectionStatus("Wireless debugging pairing requires Android 12 or later.")
+        if (!PairingNotification.notificationsEnabled(this)) {
+            fail("Notifications are disabled. Enable Nomad Cursor and Wireless debugging pairing notifications, then retry.")
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            )
             return
         }
-        try {
-            pairingDiscovery = Wadb.discoverPairingPort(this, { port ->
-                pairingEndpoint = port?.let { AdbEndpoint(it, System.currentTimeMillis()) }
-                runOnUiThread { updatePairingButton() }
-            }, { failure ->
-                DiagnosticLog.add(this, "Wireless debugging pairing discovery failed: ${DiagnosticLog.throwable(failure)}")
-            })
-            connectionDiscovery = Wadb.discoverConnectionPort(this, { port ->
-                val previousPort = connectionPort
-                connectionPort = port
-                if (previousPort != port) reconnectAttempts = 0
-                if (port != null) {
-                    getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE).edit()
-                        .putInt(CursorModeService.KEY_PORT, port)
-                        .apply()
-                }
-                if (port == null) {
-                    checkedPort = null
-                    connectionVerified = false
-                    uiHandler.removeCallbacks(retryConnection)
-                    runOnUiThread {
-                        setConnectionStatus("Wireless debugging is unavailable.")
-                        updatePairingButton()
+        if (!wirelessDebuggingEnabled()) {
+            connectionAttemptRunning = false
+            if (state.stage != StartupStage.WAITING_FOR_WIRELESS_DEBUGGING) {
+                transition(StartupEvent.WIRELESS_DEBUGGING_DISABLED)
+                settingsOpenedForCurrentWait = false
+            }
+            if (!settingsOpenedForCurrentWait) {
+                settingsOpenedForCurrentWait = true
+                openDeveloperSettings()
+            }
+            scheduleStartupPoll()
+            return
+        }
+        if (state.stage == StartupStage.WAITING_FOR_WIRELESS_DEBUGGING) {
+            transition(StartupEvent.WIRELESS_DEBUGGING_ENABLED)
+            settingsOpenedForCurrentWait = false
+        }
+        ensureDiscovery()
+        when {
+            needsPairing() -> {
+                if (connection.pairingPort != null) {
+                    if (state.stage != StartupStage.WAITING_FOR_PAIRING_CODE) {
+                        transition(StartupEvent.PAIRING_SERVICE_FOUND)
                     }
-                } else if (hasIdentity() && checkedPort != port) {
-                    checkedPort = port
-                    runOnUiThread { updatePairingButton() }
-                    verifyConnection(port)
-                } else if (!hasIdentity()) {
-                    runOnUiThread {
-                        setConnectionStatus("Wireless debugging found · pair once to connect.")
-                        updatePairingButton()
+                } else {
+                    if (state.stage != StartupStage.WAITING_FOR_PAIRING_SERVICE) {
+                        transition(StartupEvent.PAIRING_REQUIRED)
+                        settingsOpenedForCurrentWait = false
+                    }
+                    if (!settingsOpenedForCurrentWait) {
+                        settingsOpenedForCurrentWait = true
+                        openDeveloperSettings()
                     }
                 }
-            }, { failure ->
-                DiagnosticLog.add(this, "Wireless debugging connection discovery failed: ${DiagnosticLog.throwable(failure)}")
-            })
-            DiagnosticLog.add(this, "Started local WADB pairing and connection discovery.")
-        } catch (failure: Throwable) {
-            DiagnosticLog.add(this, "Wireless debugging discovery could not start: ${DiagnosticLog.throwable(failure)}")
-            setConnectionStatus("Could not start Wireless debugging discovery.")
+                scheduleStartupPoll()
+            }
+            connection.connectionPort == null -> {
+                transitionToConnecting()
+                scheduleStartupPoll()
+            }
+            else -> connectAndStart()
         }
     }
 
-    private fun verifyConnection(port: Int) {
-        if (!connectionCheckRunning.compareAndSet(false, true)) return
-        worker.execute {
-            try {
-                Wadb.connect(port, identityName = IDENTITY).use { session ->
-                    val uid = session.shell("id -u").stdout.trim()
-                    check(uid == "2000") { "Expected Android shell UID 2000, received $uid." }
-                }
-                connectionVerified = true
-                runOnUiThread {
+    private fun onDiscoveryUpdate() {
+        if (state.stage == StartupStage.WAITING_FOR_PAIRING_SERVICE && connection.pairingPort != null) {
+            transition(StartupEvent.PAIRING_SERVICE_FOUND)
+        }
+        if (state.stage == StartupStage.WAITING_FOR_PAIRING_CODE) {
+            val endpoint = connection.pairingEndpoint
+            if (endpoint == null && notifiedPairingEndpoint != null) {
+                notifiedPairingEndpoint = null
+                PairingNotification.show(
+                    this,
+                    StartupStage.WAITING_FOR_PAIRING_SERVICE,
+                    includePairingInput = false
+                )
+            } else if (endpoint != null && endpoint != notifiedPairingEndpoint) {
+                notifiedPairingEndpoint = endpoint
+                PairingNotification.show(
+                    this,
+                    StartupStage.WAITING_FOR_PAIRING_CODE,
+                    includePairingInput = true,
+                    alertAgain = true,
+                    endpoint = endpoint
+                )
+            }
+        }
+        if (needsPairing()) return
+        if (connection.connectionPort != null && state.stage == StartupStage.CONNECTING) connectAndStart()
+    }
+
+    private fun ensureDiscovery() {
+        if (discoveryStarted) return
+        discoveryStarted = true
+        connection.startDiscovery()
+    }
+
+    private fun needsPairing() = forcePairing || !connection.pairingEvidence.canAttemptConnection
+
+    private fun transitionToConnecting() {
+        if (state.stage != StartupStage.CONNECTING) transition(StartupEvent.CONNECTING_STARTED)
+    }
+
+    private fun connectAndStart() {
+        if (connectionAttemptRunning ||
+            !StartupStateMachine.canEvaluateStartup(state.stage, startupOperationRunning)
+        ) return
+        if (!wirelessDebuggingEnabled()) {
+            evaluateStartup()
+            return
+        }
+        connectionAttemptRunning = true
+        startupOperationRunning = true
+        val attemptedPort = connection.connectionPort
+        uiHandler.removeCallbacks(pollStartup)
+        transitionToConnecting()
+        connection.connectAsync { connected ->
+            runOnUiThread {
+                connectionAttemptRunning = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                connected.onFailure {
+                    startupOperationRunning = false
+                    lastFailure = FailureDetails.describe("Wireless debugging connection (port $attemptedPort)", it)
+                    fail("Wireless debugging connection failed. Retry, or choose Re-pair to pair again.")
+                }.onSuccess {
+                    startupOperationRunning = false
+                    connectionVerified = true
+                    state = StartupState(StartupStage.IDLE)
+                    PairingNotification.cancel(this)
                     setConnectionStatus("Connected · Wireless debugging is ready.")
                     updatePairingButton()
-                    reconnectAttempts = 0
+                    DiagnosticLog.add(this, "Wireless debugging connection verified; Android shell UID is 2000.")
                 }
-            } catch (failure: Throwable) {
-                connectionVerified = false
-                DiagnosticLog.add(this, "Wireless debugging reconnect failed: ${DiagnosticLog.throwable(failure)}")
-                runOnUiThread {
-                    setConnectionStatus("Paired · reconnecting automatically. Tap to retry.")
-                    updatePairingButton()
-                    uiHandler.removeCallbacks(retryConnection)
-                    val delay = (RECONNECT_DELAY_MS shl reconnectAttempts.coerceAtMost(4)).coerceAtMost(MAX_RECONNECT_DELAY_MS)
-                    reconnectAttempts++
-                    uiHandler.postDelayed(retryConnection, delay)
-                }
-            } finally {
-                connectionCheckRunning.set(false)
             }
         }
     }
 
-    private val retryConnection = Runnable {
-        val port = connectionPort
-        if (activityResumed && port != null && hasIdentity()) verifyConnection(port)
+    private fun handlePairingIntent(intent: Intent?) {
+        if (intent?.action != PairingNotification.ACTION_PAIR) return
+        val code = PairingNotification.readCode(intent)
+        setIntent(Intent(this, MainActivity::class.java))
+        if (!StartupStateMachine.canAcceptPairingCode(state.stage)) return
+        PairingNotification.cancel(this)
+        val port = intent.getIntExtra(PairingNotification.EXTRA_PAIRING_PORT, -1)
+        val discoveredAt = intent.getLongExtra(PairingNotification.EXTRA_PAIRING_DISCOVERED_AT, 0L)
+        if (code == null || code.length != 6 || code.any { it !in '0'..'9' } ||
+            port !in 1..65535 || discoveredAt <= 0
+        ) {
+            lastFailure = "Pairing code expired or was not six digits."
+            if (connection.pairingPort != null) {
+                PairingNotification.show(
+                    this,
+                    StartupStage.WAITING_FOR_PAIRING_CODE,
+                    endpoint = connection.pairingEndpoint
+                )
+            }
+            setConnectionStatus("That pairing code expired or was invalid. Request a fresh code.")
+            return
+        }
+        if (!hasLocalNetworkPermission() || !hasNotificationPermission()) {
+            PairingNotification.show(
+                this,
+                StartupStage.WAITING_FOR_PAIRING_SERVICE,
+                includePairingInput = false
+            )
+            evaluateStartup()
+            return
+        }
+        if (!wirelessDebuggingEnabled()) {
+            transition(StartupEvent.WIRELESS_DEBUGGING_DISABLED)
+            settingsOpenedForCurrentWait = true
+            PairingNotification.show(this, state.stage, includePairingInput = false)
+            openDeveloperSettings()
+            scheduleStartupPoll()
+            return
+        }
+        if (state.stage == StartupStage.IDLE) {
+            transition(StartupEvent.START)
+            transition(StartupEvent.PAIRING_REQUIRED)
+        }
+        transition(StartupEvent.PAIRING_CODE_SUBMITTED)
+        ensureDiscovery()
+        connection.pair(code, AdbEndpoint(port, discoveredAt)) { result ->
+            runOnUiThread {
+                result.onFailure {
+                    lastFailure = FailureDetails.describe("Wireless ADB pairing", it, code)
+                    fail("Wireless debugging pairing failed. Retry with a fresh pairing code.")
+                }.onSuccess {
+                    forcePairing = false
+                    PairingNotification.cancel(this)
+                    transition(StartupEvent.PAIRING_SUCCEEDED)
+                    setConnectionStatus("Paired. Waiting for the Wireless debugging connection endpoint…")
+                    waitForConnectionPort()
+                }
+            }
+        }
     }
+
+    private fun waitForConnectionPort() {
+        if (!wirelessDebuggingEnabled()) {
+            transition(StartupEvent.WIRELESS_DEBUGGING_DISABLED)
+            openDeveloperSettings()
+            scheduleStartupPoll()
+            return
+        }
+        ensureDiscovery()
+        if (connection.connectionPort != null) connectAndStart()
+        else {
+            transitionToConnecting()
+            scheduleStartupPoll()
+        }
+    }
+
+    private fun fail(message: String) {
+        startupOperationRunning = false
+        connectionAttemptRunning = false
+        lastFailure = lastFailure ?: message
+        uiHandler.removeCallbacks(pollStartup)
+        transition(StartupEvent.FAILURE)
+        setConnectionStatus(message)
+        updatePairingButton()
+    }
+
+    private fun transition(event: StartupEvent) {
+        val previous = state.stage
+        state = StartupStateMachine.transition(state, event)
+        DiagnosticLog.add(this, "Wireless debugging startup transition $previous --$event--> ${state.stage}.")
+        if (StartupStateMachine.shouldAlertPairingCodeNotification(previous, state.stage)) {
+            val endpoint = connection.pairingEndpoint
+            notifiedPairingEndpoint = endpoint
+            PairingNotification.show(
+                this,
+                state.stage,
+                includePairingInput = endpoint != null,
+                alertAgain = true,
+                endpoint = endpoint
+            )
+            return
+        }
+        when (state.stage) {
+            StartupStage.IDLE -> PairingNotification.cancel(this)
+            StartupStage.CHECKING_PREREQUISITES,
+            StartupStage.WAITING_FOR_LOCAL_NETWORK_PERMISSION,
+            StartupStage.WAITING_FOR_NOTIFICATION_PERMISSION,
+            StartupStage.WAITING_FOR_WIRELESS_DEBUGGING,
+            StartupStage.WAITING_FOR_PAIRING_SERVICE,
+            StartupStage.WAITING_FOR_PAIRING_CODE,
+            StartupStage.PAIRING,
+            StartupStage.CONNECTING,
+            StartupStage.STARTING_PRIVILEGED_SERVICE,
+            StartupStage.STARTING_DESKTOP_STREAM,
+            StartupStage.RUNNING,
+            StartupStage.STOPPING,
+            StartupStage.FAILED -> PairingNotification.show(this, state.stage)
+        }
+        updatePairingButton()
+    }
+
+    private fun openDeveloperSettings() {
+        runCatching { startActivity(developerSettingsIntent()) }.onFailure {
+            lastFailure = "Could not open Developer options: ${it.message}"
+            setConnectionStatus("Open Settings → Developer options → Wireless debugging. Setup will continue waiting.")
+        }
+    }
+
+    private fun scheduleStartupPoll() {
+        uiHandler.removeCallbacks(pollStartup)
+        uiHandler.postDelayed(pollStartup, STARTUP_POLL_INTERVAL_MS)
+    }
+
+    private val pollStartup = Runnable {
+        if (state.stage in WAITING_STAGES) evaluateStartup()
+    }
+
+    private fun wirelessDebuggingEnabled(): Boolean {
+        val enabled = runCatching {
+            Settings.Global.getString(contentResolver, WIRELESS_DEBUGGING_SETTING)
+        }.getOrNull()
+        return when (enabled) {
+            "1" -> true
+            "0" -> false
+            else -> connection.wirelessDebuggingAdvertised
+        }
+    }
+
+    private fun hasLocalNetworkPermission(): Boolean =
+        Build.VERSION.SDK_INT < 37 ||
+            checkSelfPermission(LOCAL_NETWORK_PERMISSION) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
     private fun updatePairingButton() {
         if (!::pairingButton.isInitialized) return
         pairingButton.text = when {
-            hasIdentity() && connectionVerified -> "Wireless debugging settings"
-            hasIdentity() && pairingEndpoint != null -> "Re-pair using Android notification"
-            hasIdentity() -> "Re-pair Wireless debugging"
-            pairingEndpoint != null -> "Pair using Android notification"
+            state.stage in WAITING_STAGES -> StartupStateMachine.progressMessage(state)
+            connection.hasIdentity && connectionVerified -> "Wireless debugging settings"
+            connection.hasIdentity -> "Reconnect Wireless debugging"
+            connection.pairingPort != null -> "Pair using Android notification"
             else -> "Set up Wireless debugging"
         }
+        if (::connectionStatus.isInitialized && connection.hasIdentity && connectionVerified) {
+            connectionStatus.text = "Connected · Wireless debugging is ready."
+        }
     }
-
-    private fun hasIdentity() = runCatching { Wadb.hasIdentity(IDENTITY) }.getOrDefault(false)
 
     private fun developerSettingsIntent(): Intent =
         Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).takeIf { it.resolveActivity(packageManager) != null }
@@ -330,7 +670,7 @@ class MainActivity : Activity() {
             return
         }
         val port = connectionPort
-        if (!hasIdentity() || port == null) {
+        if (!connection.hasIdentity || port == null) {
             showToast("Pair Nomad Cursor and wait for Wireless debugging to connect.")
             return
         }
@@ -377,18 +717,6 @@ class MainActivity : Activity() {
         return MotionObservationService.isRecoveryEnabled(this)
     }
 
-    private fun closeDiscovery() {
-        runCatching { pairingDiscovery?.close() }
-        runCatching { connectionDiscovery?.close() }
-        pairingDiscovery = null
-        connectionDiscovery = null
-        pairingEndpoint = null
-        connectionPort = null
-        connectionVerified = false
-        checkedPort = null
-        uiHandler.removeCallbacks(retryConnection)
-    }
-
     private fun setConnectionStatus(text: String) {
         if (::connectionStatus.isInitialized) connectionStatus.text = text
     }
@@ -425,12 +753,29 @@ class MainActivity : Activity() {
         android.widget.Toast.makeText(this, message, android.widget.Toast.LENGTH_LONG).show()
 
     companion object {
-        const val PREFS = "cursor_connection"
-        const val KEY_CONNECTION_PORT = "last_connection_port"
-        private const val IDENTITY = "nomad-cursor"
+        const val EXTRA_FORCE_PAIRING = "force_wireless_debugging_pairing"
+        const val EXTRA_PAIRING_SUCCEEDED = "wireless_debugging_pairing_succeeded"
+        private const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
+        private const val WIRELESS_DEBUGGING_SETTING = "adb_wifi_enabled"
+        private const val LOCAL_NETWORK_REQUEST = 22
         private const val NOTIFICATION_PERMISSION_REQUEST = 20
         private const val CURSOR_NOTIFICATION_PERMISSION = 21
-        private const val RECONNECT_DELAY_MS = 2_500L
-        private const val MAX_RECONNECT_DELAY_MS = 30_000L
+        private const val STARTUP_POLL_INTERVAL_MS = 1_000L
+        private const val CONNECTION_HEALTH_INTERVAL_MS = 30_000L
+        private const val STATE_STAGE = "startup_stage"
+        private const val STATE_FAILED_STAGE = "startup_failed_stage"
+        private const val STATE_FORCE_PAIRING = "startup_force_pairing"
+        private const val STATE_LAST_FAILURE = "startup_last_failure"
+        private val WAITING_STAGES = setOf(
+            StartupStage.WAITING_FOR_LOCAL_NETWORK_PERMISSION,
+            StartupStage.WAITING_FOR_NOTIFICATION_PERMISSION,
+            StartupStage.WAITING_FOR_WIRELESS_DEBUGGING,
+            StartupStage.WAITING_FOR_PAIRING_SERVICE,
+            StartupStage.WAITING_FOR_PAIRING_CODE,
+            StartupStage.PAIRING,
+            StartupStage.CONNECTING,
+            StartupStage.STARTING_PRIVILEGED_SERVICE,
+            StartupStage.STARTING_DESKTOP_STREAM
+        )
     }
 }

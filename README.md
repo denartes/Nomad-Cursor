@@ -5,7 +5,7 @@ Nomad Cursor is an experimental Android application for investigating a phone-as
 ## Current experimental build
 
 - Android Gradle project, package `com.denartes.nomad.cursor`, version 0.1.0.
-- Local wireless debugging pairing and connection using the WADB library, with Keystore-backed identity.
+- Wireless debugging setup, notification pairing and ADB reconnection adapted from Nomad DEX.
 - Capability diagnostics for shell access, `/dev/uhid`, Android input command availability and API level.
 - An in-app gesture test surface. With a paired shell connection it attempts an experimental UHID mouse on the primary display (display ID 0); device recognition and pointer routing are firmware-dependent and must be confirmed on-device.
 - A time-limited AccessibilityService motion observation experiment for API 34+. It requests touchscreen and mouse motion events and logs source/action information.
@@ -21,8 +21,8 @@ The accessibility motion callback remains observation-only; it is not used as th
 
 1. Install the debug APK produced by CI.
 2. Enable **Developer options → Wireless debugging**.
-3. If Wireless debugging is off, tap **Set up Wireless debugging**; Nomad Cursor opens Android **Developer options** (not Samsung Connections). Enable Wireless debugging, open **Pair device with pairing code**, return to the app and tap **Pair using Android notification**. Enter the six-digit code directly in the notification action, matching Nomad DEX.
-4. Reopen the app or wait for mDNS discovery; an existing Keystore identity reconnects automatically. Developer diagnostics has the capability probe.
+3. Tap **Set up Wireless debugging**. Nomad Cursor opens Android **Developer options** (not Samsung Connections) when setup needs it. Enable Wireless debugging and open **Pair device with pairing code**; discovery continues while Settings is open. When Android advertises the pairing service, Nomad Cursor posts its pairing-code notification automatically. Enter the six-digit code in the notification action.
+4. An existing Keystore identity is authenticated and reconnected automatically when the connection endpoint is discovered. Developer diagnostics has the capability probe and DEX-style manual connection-port fallback. Long-press the Wireless debugging control or choose **Re-pair Wireless debugging** in diagnostics to explicitly pair again.
 5. Review and copy diagnostics. They include build fingerprint, shell identity, command/API availability and full exception text, but do not log the pairing code or ADB identity.
 6. Enable “Nomad Cursor motion diagnostics” in Accessibility settings when prompted; this is required for the independent hardware-key stop. The optional timed motion-observation button only records events and does not intercept them.
 7. Open the trackpad gesture test to validate UHID mouse creation separately. Test cursor appearance, movement and cleanup.
@@ -58,6 +58,47 @@ Diagnostics are available in-app and can be copied to clipboard. Device testing 
 
 Do not treat untested items as validated. The APK has not been tested on physical hardware by the build pipeline.
 
+## Wireless debugging source parity
+
+The Wireless debugging subsystem was ported against Nomad DEX `main` commit
+[`3c45660daf1ed8a62a6639f02aeb96185069c6a8`](https://github.com/denartes/Nomad-DEX/commit/3c45660daf1ed8a62a6639f02aeb96185069c6a8).
+The port follows its `StartupStateMachine`, `AdbEndpoint`, `PairingEvidence`,
+`AdbPrivilegedConnection`, `PairingNotification`, and `PairingReplyService`
+flows, including permission sequencing, Developer options navigation,
+generation-guarded mDNS discovery, automatic RemoteInput notification,
+Keystore fingerprint checks, identity-scoped pairing state, manual connection
+port fallback, and connection retry/error handling.
+
+Remaining differences are constrained to the Cursor integration:
+
+- The application identity and persistent WADB identity are
+  `com.denartes.nomad.cursor` and `nomad-cursor`; they are not shared with DEX.
+- `targetSdk` remains 35 for the Android 15 target rather than DEX's 37. The
+  API-37 local-network permission declaration/check is retained but is only
+  requested on API 37+.
+- DEX's `AdbPrivilegedConnection` launches and supervises its DeX-specific
+  `ShellEntry` command protocol. Cursor instead keeps the same authenticated
+  ADB identity/session checks in `AdbPrivilegedConnection` and uses its
+  existing `UhidBridge`/`UhidShellMain` protocol for UHID. That separate shell
+  channel is required by Cursor's input function; it is not a Wireless
+  debugging replacement.
+- DEX's DeX startup continues from ADB connection into privileged service,
+  display-stream startup and a viewer. Cursor stops setup at authenticated
+  ADB readiness; cursor activation remains a separate timed operation.
+- Cursor retains its existing compact main screen and developer diagnostics
+  screen instead of importing DEX's DeX UI and troubleshooting activity.
+  Diagnostics expose the same manual connection-port fallback, while manual
+  pairing ports remain unusable for interactive pairing, as in DEX.
+- Cursor uses the existing `DiagnosticLog` store and redacts pairing codes
+  and 64-character hexadecimal tokens. DEX's separate bounded asynchronous
+  `AdbDiagnostics` store is not used.
+
+The DEX notification, RemoteInput, foreground reply-service lifecycle,
+pairing evidence rules and endpoint selection semantics are otherwise
+preserved. These source-level adaptations do not validate device behavior;
+Galaxy S25 Wireless debugging pairing and reconnection still require physical
+testing.
+
 ## Build from source
 
 Requires JDK 21, Android SDK Platform 37.0 and Build-Tools 37.0.0:
@@ -80,4 +121,4 @@ resolve to the platform's Android 15 framework implementation.
 
 ## Attribution and license
 
-Nomad Cursor is licensed under Apache License 2.0; see [LICENSE](LICENSE). Reused/adapted Nomad DEX sources are `TrackpadController.kt`, `privileged/UhidMouseProtocol.kt`, `PairingNotification.kt`, `PairingReplyService.kt`, and the applicable mDNS/pair/connect lifecycle from `AdbPrivilegedConnection.kt` and `MainActivity.kt`. The DeX mouse backend assumes a non-primary display, so UHID is adapted to display 0 and runtime screen dimensions. Pairing/settings flow uses Android Developer options and the same mutable `RemoteInput` foreground-service interaction. Nomad DEX is Copyright 2026 Nomad DEX contributors, Apache-2.0: https://github.com/denartes/Nomad-DEX. Wireless ADB uses WADB 1.0.2 by Trinadh Thatakula, Apache-2.0; full third-party notices are in [NOTICE](NOTICE) and [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY).
+Nomad Cursor is licensed under Apache License 2.0; see [LICENSE](LICENSE). Reused/adapted Nomad DEX sources are `TrackpadController.kt`, `privileged/UhidMouseProtocol.kt`, and the Wireless debugging `StartupStateMachine.kt`, `AdbEndpoint.kt`, `PairingEvidence.kt`, `PairingNotification.kt`, `PairingReplyService.kt`, `AdbPrivilegedConnection.kt` and corresponding startup flow in `MainActivity.kt`, pinned to commit `3c45660daf1ed8a62a6639f02aeb96185069c6a8`. The DeX mouse backend assumes a non-primary display, so UHID is adapted to display 0 and runtime screen dimensions. Nomad DEX is Copyright 2026 Nomad DEX contributors, Apache-2.0: https://github.com/denartes/Nomad-DEX. Wireless ADB uses WADB 1.0.2 by Trinadh Thatakula, Apache-2.0; full third-party notices are in [NOTICE](NOTICE) and [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY).

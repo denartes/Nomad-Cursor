@@ -36,7 +36,8 @@ class CursorModeService : Service() {
 
     private fun killPrivilegedCapture(port: Int) {
         runCatching {
-            Wadb.connect(port, identityName = "nomad-cursor").use { session ->
+            AdbPrivilegedConnection.requireUsableIdentity(this)
+            Wadb.connect(port, identityName = AdbPrivilegedConnection.IDENTITY).use { session ->
                 val uid = session.shell("id -u").stdout.trim()
                 check(uid == "2000") { "Expected Android shell UID 2000, received $uid." }
                 session.shell(

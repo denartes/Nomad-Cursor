@@ -32,7 +32,8 @@ class MotionObservationService : AccessibilityService() {
                 .getInt(CursorModeService.KEY_PORT, 0)
             if (port in 1..65535) Thread({
                 runCatching {
-                    Wadb.connect(port, identityName = "nomad-cursor").use { session ->
+                    AdbPrivilegedConnection.requireUsableIdentity(this)
+                    Wadb.connect(port, identityName = AdbPrivilegedConnection.IDENTITY).use { session ->
                         check(session.shell("id -u").stdout.trim() == "2000") {
                             "Wireless debugging did not provide the Android shell identity."
                         }

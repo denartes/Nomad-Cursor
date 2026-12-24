@@ -16,16 +16,14 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import com.trinadhthatakula.wadb.Wadb
+import android.widget.EditText
+import android.widget.Toast
 import java.util.concurrent.Executors
 
 class DeveloperDiagnosticsActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
-    private var pairingPort: Int? = null
-    private var connectionPort: Int? = null
-    private var autoProbedPort: Int? = null
-    private var pairingWatch: java.io.Closeable? = null
-    private var connectionWatch: java.io.Closeable? = null
+    private lateinit var connection: AdbPrivilegedConnection
+    private var discoveryStarted = false
     private lateinit var status: TextView
     private lateinit var diagnostics: TextView
 
@@ -51,9 +49,29 @@ class DeveloperDiagnosticsActivity : Activity() {
             text = "Wireless debugging: discovering…"
             setTextColor(getColor(R.color.nomad_text))
         }
+        connection = AdbPrivilegedConnection(this) { message ->
+            runOnUiThread {
+                when (message) {
+                    "CONNECTION_ENDPOINT" -> status.text =
+                        "Wireless debugging connection endpoint ${connection.connectionPort ?: "unavailable"}."
+                    "CONNECTION_ENDPOINT_LOST" -> status.text = "Wireless debugging connection endpoint unavailable."
+                    "PAIRING_ENDPOINT" -> status.text =
+                        "Wireless debugging pairing endpoint ${connection.pairingPort ?: "unavailable"}."
+                    else -> status.text = message
+                }
+            }
+        }
         diagnostics = TextView(this).apply { textSize = 12f }
         content.addView(status)
         button(content, "Connect and probe capabilities") { probe() }
+        button(content, "Re-pair Wireless debugging") {
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .putExtra(MainActivity.EXTRA_FORCE_PAIRING, true)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            )
+        }
+        button(content, "Configure Wireless debugging port fallbacks") { editPortFallbacks() }
         button(content, "Open trackpad gesture test") { startActivity(Intent(this, TrackpadActivity::class.java)) }
         button(content, "Enable timed motion observation (30 s)") {
             MotionObservationService.start(this, 30)
@@ -79,7 +97,7 @@ class DeveloperDiagnosticsActivity : Activity() {
             status.text = "Diagnostics copied."
         }
         button(content, "Clear diagnostics") {
-            getSharedPreferences("diagnostics", MODE_PRIVATE).edit().clear().apply()
+            DiagnosticLog.clear(this)
             refreshDiagnostics()
             status.text = "Diagnostics cleared."
         }
@@ -106,13 +124,15 @@ class DeveloperDiagnosticsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        startDiscovery()
+        if (!discoveryStarted) {
+            discoveryStarted = true
+            connection.startDiscovery()
+        }
         refreshDiagnostics()
     }
 
     override fun onDestroy() {
-        runCatching { pairingWatch?.close() }
-        runCatching { connectionWatch?.close() }
+        connection.close()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -121,107 +141,124 @@ class DeveloperDiagnosticsActivity : Activity() {
         parent.addView(Button(this).apply { text = label; setOnClickListener { action() } })
     }
 
-    private fun startDiscovery() {
-        if (!Wadb.isSupported()) {
-            status.text = "Wireless ADB pairing requires Android 12 or later."
-            return
-        }
-        runCatching { pairingWatch?.close() }
-        runCatching { connectionWatch?.close() }
-        pairingPort = null
-        connectionPort = null
-        runCatching {
-            pairingWatch = Wadb.discoverPairingPort(this, { port ->
-                pairingPort = port
-                runOnUiThread { status.text = "Pairing endpoint ${port ?: "unavailable"}." }
-            }, { error ->
-                DiagnosticLog.add(this, "Pairing mDNS discovery failed: ${DiagnosticLog.throwable(error)}")
-            })
-            connectionWatch = Wadb.discoverConnectionPort(this, { port ->
-                connectionPort = port
-                if (port != null) {
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_CONNECTION_PORT, port).apply()
-                    if (Wadb.hasIdentity(IDENTITY) && autoProbedPort != port) {
-                        autoProbedPort = port
-                        runOnUiThread { probe() }
-                    }
-                } else {
-                    autoProbedPort = null
-                }
-                runOnUiThread { status.text = "Wireless debugging connection endpoint ${port ?: "unavailable"}." }
-            }, { error ->
-                DiagnosticLog.add(this, "Connection mDNS discovery failed: ${DiagnosticLog.throwable(error)}")
-            })
-            DiagnosticLog.add(this, "Started local WADB pairing and connection mDNS discovery.")
-        }.onFailure {
-            DiagnosticLog.add(this, "Could not start WADB discovery: ${DiagnosticLog.throwable(it)}")
-            status.text = "Discovery failed: ${it.message}"
-        }
-    }
-
     private fun probe() {
-        val port = connectionPort
-        if (port == null) {
+        if (connection.connectionPort == null) {
             status.text = "No Wireless debugging connection endpoint. Turn Wireless debugging on and refresh."
             return
         }
         status.text = "Connecting and running local capability probes…"
-        worker.execute {
-            val report = buildString {
-                appendLine("Android API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
-                appendLine("Manufacturer=${Build.MANUFACTURER}; model=${Build.MODEL}; fingerprint=${Build.FINGERPRINT}")
-                appendLine("Accessibility setMotionEventSources available=${Build.VERSION.SDK_INT >= 34}")
-                appendLine("Touch source=0x${InputDevice.SOURCE_TOUCHSCREEN.toString(16)} mouse source=0x${InputDevice.SOURCE_MOUSE.toString(16)}")
-                runCatching {
-                    val infoClass = AccessibilityServiceInfo::class.java
-                    val motionSetter = infoClass.getMethod("setMotionEventSources", Int::class.javaPrimitiveType)
-                    val serviceCallback = android.accessibilityservice.AccessibilityService::class.java
-                        .getMethod("onMotionEvent", android.view.MotionEvent::class.java)
-                    appendLine("Runtime accessibility APIs: ${motionSetter.name}, ${serviceCallback.name}")
-                }.onFailure { appendLine("Runtime accessibility API probe failed: ${DiagnosticLog.throwable(it)}") }
-                runCatching {
-                    val managerClass = Class.forName("android.hardware.input.InputManager")
-                    val monitor = managerClass.methods.firstOrNull { it.name == "monitorGestureInput" }
-                    appendLine("Runtime hidden monitorGestureInput reflection=${monitor?.toGenericString() ?: "not exposed"}")
-                }.onFailure { appendLine("Hidden InputManager API reflection failed: ${DiagnosticLog.throwable(it)}") }
-                runCatching {
-                    val manager = Class.forName("android.hardware.input.InputManagerGlobal")
-                    val monitor = manager.getMethod("monitorGestureInput", String::class.java, Int::class.javaPrimitiveType)
-                    val inputMonitor = Class.forName("android.view.InputMonitor")
-                    val pilfer = inputMonitor.getMethod("pilferPointers")
-                    val receiver = Class.forName("android.view.InputEventReceiver")
-                        .getConstructor(Class.forName("android.view.InputChannel"), android.os.Looper::class.java)
-                    appendLine("Runtime capture API: ${monitor.toGenericString()}")
-                    appendLine("Runtime pilfer API: ${pilfer.toGenericString()}")
-                    appendLine("Runtime receiver constructor: ${receiver.toGenericString()}")
-                }.onFailure { appendLine("Runtime system input capture API probe failed: ${DiagnosticLog.throwable(it)}") }
-                runCatching {
-                    val display = (getSystemService(DISPLAY_SERVICE) as DisplayManager)
-                        .getDisplay(android.view.Display.DEFAULT_DISPLAY)
-                    appendLine("Primary display=${display?.displayId} size=${display?.mode?.physicalWidth}x${display?.mode?.physicalHeight}")
-                }.onFailure { appendLine("Primary display probe failed: ${DiagnosticLog.throwable(it)}") }
-                appendLine("Enabled Nomad accessibility service=${isAccessibilityEnabled()}")
-                appendLine("WADB supported=${Wadb.isSupported()}")
-                runCatching {
-                    Wadb.connect(port, identityName = IDENTITY).use { session ->
-                        val result = session.shell(
-                            "id; id -u; getprop ro.build.version.release; getprop ro.build.version.sdk; " +
-                                "getprop ro.build.fingerprint; ls -l /dev/uhid 2>&1; " +
-                                "test -r /dev/uhid && echo UHID_READABLE || echo UHID_NOT_READABLE; " +
-                                "test -w /dev/uhid && echo UHID_WRITABLE || echo UHID_NOT_WRITABLE; " +
-                                                    "cmd input help 2>&1; cmd package check-permission android.permission.MONITOR_INPUT com.android.shell 2>&1; " +
-                                                    "cmd package check-permission android.permission.INJECT_EVENTS com.android.shell 2>&1; " +
-                                                    "dumpsys input | grep -i -A4 -B2 'Nomad Cursor' 2>&1; service list | grep -i input"
-                        )
-                        appendLine("ADB shell exit=${result.exitCode}")
-                        appendLine("ADB shell stdout:\n${result.stdout}")
-                        appendLine("ADB shell stderr:\n${result.stderr}")
+        connection.connectAsync { connected ->
+            connected.onFailure {
+                runOnUiThread {
+                    status.text = "Wireless debugging connection failed: ${FailureDetails.describe("ADB probe", it)}"
+                }
+            }.onSuccess {
+                worker.execute {
+                    val report = buildString {
+                        appendLine("Android API ${Build.VERSION.SDK_INT} (${Build.VERSION.RELEASE})")
+                        appendLine("Manufacturer=${Build.MANUFACTURER}; model=${Build.MODEL}; fingerprint=${Build.FINGERPRINT}")
+                        appendLine("Accessibility setMotionEventSources available=${Build.VERSION.SDK_INT >= 34}")
+                        appendLine("Touch source=0x${InputDevice.SOURCE_TOUCHSCREEN.toString(16)} mouse source=0x${InputDevice.SOURCE_MOUSE.toString(16)}")
+                        runCatching {
+                            val infoClass = AccessibilityServiceInfo::class.java
+                            val motionSetter = infoClass.getMethod("setMotionEventSources", Int::class.javaPrimitiveType)
+                            val serviceCallback = android.accessibilityservice.AccessibilityService::class.java
+                                .getMethod("onMotionEvent", android.view.MotionEvent::class.java)
+                            appendLine("Runtime accessibility APIs: ${motionSetter.name}, ${serviceCallback.name}")
+                        }.onFailure { appendLine("Runtime accessibility API probe failed: ${DiagnosticLog.throwable(it)}") }
+                        runCatching {
+                            val managerClass = Class.forName("android.hardware.input.InputManager")
+                            val monitor = managerClass.methods.firstOrNull { it.name == "monitorGestureInput" }
+                            appendLine("Runtime hidden monitorGestureInput reflection=${monitor?.toGenericString() ?: "not exposed"}")
+                        }.onFailure { appendLine("Hidden InputManager API reflection failed: ${DiagnosticLog.throwable(it)}") }
+                        runCatching {
+                            val manager = Class.forName("android.hardware.input.InputManagerGlobal")
+                            val monitor = manager.getMethod(
+                                "monitorGestureInput",
+                                String::class.java,
+                                Int::class.javaPrimitiveType
+                            )
+                            val inputMonitor = Class.forName("android.view.InputMonitor")
+                            val pilfer = inputMonitor.getMethod("pilferPointers")
+                            val receiver = Class.forName("android.view.InputEventReceiver")
+                                .getConstructor(Class.forName("android.view.InputChannel"), android.os.Looper::class.java)
+                            appendLine("Runtime capture API: ${monitor.toGenericString()}")
+                            appendLine("Runtime pilfer API: ${pilfer.toGenericString()}")
+                            appendLine("Runtime receiver constructor: ${receiver.toGenericString()}")
+                        }.onFailure { appendLine("Runtime system input capture API probe failed: ${DiagnosticLog.throwable(it)}") }
+                        runCatching {
+                            val display = (getSystemService(DISPLAY_SERVICE) as DisplayManager)
+                                .getDisplay(android.view.Display.DEFAULT_DISPLAY)
+                            appendLine("Primary display=${display?.displayId} size=${display?.mode?.physicalWidth}x${display?.mode?.physicalHeight}")
+                        }.onFailure { appendLine("Primary display probe failed: ${DiagnosticLog.throwable(it)}") }
+                        appendLine("Enabled Nomad accessibility service=${isAccessibilityEnabled()}")
+                        appendLine("WADB supported=${connection.isSupported}")
+                        runCatching {
+                            appendLine(
+                                connection.runShellProbe(
+                                    "id; id -u; getprop ro.build.version.release; getprop ro.build.version.sdk; " +
+                                        "getprop ro.build.fingerprint; ls -l /dev/uhid 2>&1; " +
+                                        "test -r /dev/uhid && echo UHID_READABLE || echo UHID_NOT_READABLE; " +
+                                        "test -w /dev/uhid && echo UHID_WRITABLE || echo UHID_NOT_WRITABLE; " +
+                                        "cmd input help 2>&1; cmd package check-permission android.permission.MONITOR_INPUT com.android.shell 2>&1; " +
+                                        "cmd package check-permission android.permission.INJECT_EVENTS com.android.shell 2>&1; " +
+                                        "dumpsys input | grep -i -A4 -B2 'Nomad Cursor' 2>&1; service list | grep -i input"
+                                )
+                            )
+                        }.onFailure { appendLine("ADB connection/probe exception:\n${DiagnosticLog.throwable(it)}") }
                     }
-                }.onFailure { appendLine("ADB connection/probe exception:\n${DiagnosticLog.throwable(it)}") }
+                    DiagnosticLog.add(this, "Capability probe completed:\n$report")
+                    runOnUiThread {
+                        status.text = "Probe complete. Review or copy diagnostics."
+                        refreshDiagnostics()
+                    }
+                }
             }
-            DiagnosticLog.add(this, "Capability probe completed:\n$report")
-            runOnUiThread { status.text = "Probe complete. Review or copy diagnostics."; refreshDiagnostics() }
         }
+    }
+
+    private fun editPortFallbacks() {
+        val prefs = getSharedPreferences(AdbPrivilegedConnection.PORT_PREFERENCES, MODE_PRIVATE)
+        val inputs = listOf(
+            EditText(this).apply {
+                hint = "Manual pairing port (blank for automatic)"
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                setText(prefs.getInt(AdbPrivilegedConnection.MANUAL_PAIRING_PORT, 0).takeIf { it > 0 }?.toString().orEmpty())
+            },
+            EditText(this).apply {
+                hint = "Manual connection port (blank for automatic)"
+                inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                setText(prefs.getInt(AdbPrivilegedConnection.MANUAL_CONNECTION_PORT, 0).takeIf { it > 0 }?.toString().orEmpty())
+            }
+        )
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 8, 24, 0)
+            inputs.forEach(::addView)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Wireless debugging port fallbacks")
+            .setMessage("Blank uses mDNS discovery. Manual pairing ports are recorded for parity with Nomad DEX but interactive pairing requires an advertised pairing service.")
+            .setView(container)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val parsed = inputs.map {
+                    val value = it.text.toString().trim()
+                    if (value.isEmpty()) 0 else value.toIntOrNull()?.takeIf { port -> port in 1..65535 } ?: -1
+                }
+                if (parsed.any { it < 0 }) {
+                    Toast.makeText(this, "Ports must be 1–65535 or blank.", Toast.LENGTH_LONG).show()
+                } else {
+                    prefs.edit()
+                        .putInt(AdbPrivilegedConnection.MANUAL_PAIRING_PORT, parsed[0])
+                        .putInt(AdbPrivilegedConnection.MANUAL_CONNECTION_PORT, parsed[1])
+                        .apply()
+                    connection.refreshManualPorts()
+                    connection.startDiscovery()
+                    status.text = "Port fallbacks saved. Refreshing mDNS discovery."
+                }
+            }
+            .show()
     }
 
     private fun isAccessibilityEnabled(): Boolean {
@@ -235,9 +272,4 @@ class DeveloperDiagnosticsActivity : Activity() {
         diagnostics.text = DiagnosticLog.get(this)
     }
 
-    companion object {
-        const val PREFS = "cursor_connection"
-        const val KEY_CONNECTION_PORT = "last_connection_port"
-        private const val IDENTITY = "nomad-cursor"
-    }
 }
