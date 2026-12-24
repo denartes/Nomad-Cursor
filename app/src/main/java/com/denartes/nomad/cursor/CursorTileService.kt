@@ -4,7 +4,6 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Build
-import android.provider.Settings
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
@@ -14,12 +13,15 @@ class CursorTileService : TileService() {
         val active = CursorModeService.isActive(this)
         val starting = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
             .getBoolean(CursorModeService.KEY_ACTIVE, false) && !active
+        val phase = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
+            .getString(CursorModeService.KEY_PHASE, CursorModeService.PHASE_IDLE)
         val readyToStart = prerequisitesReady()
         qsTile?.apply {
             label = getString(R.string.app_name)
             state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             subtitle = when {
                 active -> "Cursor enabled · tap to disable"
+                phase == CursorModeService.PHASE_STOPPING -> "Stopping…"
                 starting -> "Starting…"
                 readyToStart -> "Tap to enable"
                 else -> "Open Nomad Cursor to set up"
@@ -36,15 +38,15 @@ class CursorTileService : TileService() {
             refresh(this)
             return
         }
-        val port = prefs.getInt(CursorModeService.KEY_PORT, 0)
-        if (!wirelessDebuggingEnabled() || !hasIdentity() || port !in 1..65535 ||
+        val wirelessLifecycle = WirelessDebuggingLifecycle(this)
+        if ((!wirelessLifecycle.canManage() && wirelessLifecycle.isEnabled() != true) || !hasIdentity() ||
             RecoveryReadiness.check(this, logFailure = true) != RecoveryStatus.READY
         ) {
             openMain()
             return
         }
 
-        runCatching { CursorModeService.requestStart(this, port) }
+        runCatching { CursorModeService.requestStart(this) }
             .onFailure {
                 DiagnosticLog.add(this, "Quick Settings cursor start request failed: ${DiagnosticLog.throwable(it)}")
                 openMain()
@@ -58,16 +60,10 @@ class CursorTileService : TileService() {
     }
 
     private fun prerequisitesReady(): Boolean {
-        val port = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
-            .getInt(CursorModeService.KEY_PORT, 0)
-        return wirelessDebuggingEnabled() && hasIdentity() && port in 1..65535 &&
+        val wirelessLifecycle = WirelessDebuggingLifecycle(this)
+        return (wirelessLifecycle.canManage() || wirelessLifecycle.isEnabled() == true) && hasIdentity() &&
             RecoveryReadiness.check(this) == RecoveryStatus.READY
     }
-
-    private fun wirelessDebuggingEnabled() =
-        runCatching {
-            Settings.Global.getString(contentResolver, MainActivity.WIRELESS_DEBUGGING_SETTING)
-        }.getOrNull() != "0"
 
     private fun hasIdentity() = AdbPrivilegedConnection.hasIdentity(this) &&
         AdbPrivilegedConnection.pairingEvidence(this).canAttemptConnection

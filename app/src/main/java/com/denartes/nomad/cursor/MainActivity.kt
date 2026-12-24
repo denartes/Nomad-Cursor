@@ -33,12 +33,14 @@ class MainActivity : Activity() {
     private var notifiedPairingEndpoint: AdbEndpoint? = null
     private var connectionAttemptRunning = false
     private var startupOperationRunning = false
+    private var managementGrantRunning = false
     @Volatile private var connectionPort: Int? = null
     @Volatile private var connectionVerified = false
     @Volatile private var lastFailure: String? = null
     private lateinit var connectionStatus: TextView
     private lateinit var pairingButton: Button
     private lateinit var cursorButton: Button
+    private lateinit var cursorStatus: TextView
     private lateinit var recoveryStatus: TextView
     private lateinit var recoveryButton: Button
     private val refreshUi = object : Runnable {
@@ -50,7 +52,15 @@ class MainActivity : Activity() {
     }
     private val connectionHealthCheck = object : Runnable {
         override fun run() {
-            if (state.stage == StartupStage.IDLE && connection.hasIdentity &&
+            if (!wirelessDebuggingEnabled() && WirelessDebuggingLifecycle(this@MainActivity).canManage()) {
+                if (state.stage != StartupStage.IDLE) {
+                    state = StartupState(StartupStage.IDLE)
+                    startupOperationRunning = false
+                    connectionAttemptRunning = false
+                    uiHandler.removeCallbacks(pollStartup)
+                }
+                setConnectionStatus("Wireless debugging is off · enabling Cursor will start it automatically.")
+            } else if (state.stage == StartupStage.IDLE && connection.hasIdentity &&
                 connection.connectionEndpoint != null && !connectionAttemptRunning
             ) {
                 connection.connectAsync { result ->
@@ -63,6 +73,7 @@ class MainActivity : Activity() {
                                 uiHandler.removeCallbacks(pollStartup)
                             }
                             setConnectionStatus("Connected · Wireless debugging is ready.")
+                            ensureWirelessDebuggingManagement()
                         }.onFailure {
                             connectionVerified = false
                             setConnectionStatus("Wireless debugging disconnected · reconnecting automatically.")
@@ -89,6 +100,14 @@ class MainActivity : Activity() {
                     "CONNECTION_ENDPOINT_LOST" -> {
                         connectionPort = null
                         connectionVerified = false
+                        if (!wirelessDebuggingEnabled() && WirelessDebuggingLifecycle(this).canManage()) {
+                            state = StartupState(StartupStage.IDLE)
+                            startupOperationRunning = false
+                            connectionAttemptRunning = false
+                            uiHandler.removeCallbacks(pollStartup)
+                            setConnectionStatus("Wireless debugging is off · enabling Cursor will start it automatically.")
+                            return@runOnUiThread
+                        }
                         setConnectionStatus("Wireless debugging connection endpoint is unavailable.")
                         if (state.stage == StartupStage.IDLE && connection.hasIdentity) {
                             transition(StartupEvent.CONNECTION_LOST)
@@ -131,8 +150,22 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
-        if (state.stage in WAITING_STAGES) evaluateStartup()
-        else if (state.stage == StartupStage.IDLE && connection.hasIdentity && !connectionVerified) beginStartup()
+        val wirelessLifecycle = WirelessDebuggingLifecycle(this)
+        if (state.stage in WAITING_STAGES && connection.hasIdentity &&
+            wirelessLifecycle.canManage() && wirelessLifecycle.isEnabled() == false
+        ) {
+            state = StartupState(StartupStage.IDLE)
+            startupOperationRunning = false
+            connectionAttemptRunning = false
+            uiHandler.removeCallbacks(pollStartup)
+            setConnectionStatus("Wireless debugging is off · enabling Cursor will start it automatically.")
+        } else if (state.stage in WAITING_STAGES) evaluateStartup()
+        else if (state.stage == StartupStage.IDLE && connection.hasIdentity && !connectionVerified &&
+            (wirelessDebuggingEnabled() || !WirelessDebuggingLifecycle(this).canManage())
+        ) beginStartup()
+        else if (state.stage == StartupStage.IDLE && connection.hasIdentity &&
+            wirelessLifecycle.canManage() && wirelessLifecycle.isEnabled() == false
+        ) setConnectionStatus("Wireless debugging is off · enabling Cursor will start it automatically.")
         updatePairingButton()
         updateRuntimeUi()
         uiHandler.removeCallbacks(refreshUi)
@@ -241,6 +274,8 @@ class MainActivity : Activity() {
             setOnClickListener { toggleCursorMode() }
         }
         content.addView(cursorButton, matchWidth())
+        cursorStatus = label("", 12f, R.color.nomad_secondary_text)
+        content.addView(cursorStatus, matchWidth())
         content.addView(label(
             "Emergency disable: hold Volume Up + Volume Down for one second.",
             12f,
@@ -307,11 +342,43 @@ class MainActivity : Activity() {
 
     private fun onPairAction() {
         if (connection.hasIdentity && connectionVerified) {
+            if (!WirelessDebuggingLifecycle(this).canManage()) {
+                ensureWirelessDebuggingManagement()
+                return
+            }
             startActivity(developerSettingsIntent())
             showToast("Already paired. Keep Wireless debugging enabled to reconnect automatically.")
             return
         }
         beginStartup()
+    }
+
+    private fun ensureWirelessDebuggingManagement() {
+        if (managementGrantRunning || WirelessDebuggingLifecycle(this).canManage()) {
+            CursorTileService.refresh(this)
+            updatePairingButton()
+            return
+        }
+        if (!connectionVerified || !::connection.isInitialized) return
+        managementGrantRunning = true
+        setConnectionStatus("Setting up one-tap Wireless debugging control…")
+        updatePairingButton()
+        connection.grantWirelessDebuggingManagement { result ->
+            runOnUiThread {
+                managementGrantRunning = false
+                result.onSuccess {
+                    setConnectionStatus("Connected · one-tap Wireless debugging control is ready.")
+                    DiagnosticLog.add(this, "WRITE_SECURE_SETTINGS was granted and verified for automatic Wireless debugging management.")
+                }.onFailure {
+                    setConnectionStatus(
+                        "Automatic Wireless debugging control is unavailable. Enable Wireless debugging manually."
+                    )
+                    DiagnosticLog.add(this, "Automatic Wireless debugging setup is unavailable; manual setup remains supported: ${DiagnosticLog.throwable(it)}")
+                }
+                CursorTileService.refresh(this)
+                updatePairingButton()
+            }
+        }
     }
 
     private fun restoreState(savedState: Bundle?) {
@@ -488,6 +555,7 @@ class MainActivity : Activity() {
                     state = StartupState(StartupStage.IDLE)
                     PairingNotification.cancel(this)
                     setConnectionStatus("Connected · Wireless debugging is ready.")
+                    ensureWirelessDebuggingManagement()
                     updatePairingButton()
                     DiagnosticLog.add(this, "Wireless debugging connection verified; Android shell UID is 2000.")
                 }
@@ -653,16 +721,21 @@ class MainActivity : Activity() {
 
     private fun updatePairingButton() {
         if (!::pairingButton.isInitialized) return
+        val canManageWireless = WirelessDebuggingLifecycle(this).canManage()
         pairingButton.text = when {
             state.stage in WAITING_STAGES -> StartupStateMachine.progressMessage(state)
+            managementGrantRunning -> "Setting up automatic control…"
+            connection.hasIdentity && connectionVerified && !canManageWireless -> "Set up one-tap Wireless debugging"
             connection.hasIdentity && connectionVerified -> "Wireless debugging settings"
             connection.hasIdentity -> "Reconnect Wireless debugging"
             connection.pairingPort != null -> "Pair using Android notification"
             else -> "Set up Wireless debugging"
         }
         pairingButton.visibility =
-            if (connection.hasIdentity && connectionVerified) View.GONE else View.VISIBLE
-        if (::connectionStatus.isInitialized && connection.hasIdentity && connectionVerified) {
+            if (connection.hasIdentity && connectionVerified && canManageWireless) View.GONE else View.VISIBLE
+        if (::connectionStatus.isInitialized && connection.hasIdentity && connectionVerified &&
+            canManageWireless && !managementGrantRunning
+        ) {
             connectionStatus.text = "Connected · Wireless debugging is ready."
         }
     }
@@ -674,6 +747,10 @@ class MainActivity : Activity() {
     private fun toggleCursorMode() {
         val prefs = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
         if (CursorModeService.isActive(this)) {
+            CursorModeService.requestStop(this)
+            return
+        }
+        if (prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)) {
             CursorModeService.requestStop(this)
             return
         }
@@ -689,12 +766,19 @@ class MainActivity : Activity() {
             }
             RecoveryStatus.READY -> Unit
         }
-        val port = connectionPort
-        if (!connection.hasIdentity || port == null) {
-            showToast("Pair Nomad Cursor and wait for Wireless debugging to connect.")
+        if (!WirelessDebuggingLifecycle(this).canManage() &&
+            WirelessDebuggingLifecycle(this).isEnabled() != true
+        ) {
+            if (connectionVerified) ensureWirelessDebuggingManagement()
+            else beginStartup()
+            showToast("Complete one-tap Wireless debugging setup or enable Wireless debugging manually.")
             return
         }
-        CursorModeService.requestStart(this, port)
+        if (!connection.hasIdentity || !connection.pairingEvidence.canAttemptConnection) {
+            showToast("Set up Wireless debugging pairing before enabling Cursor.")
+            return
+        }
+        CursorModeService.requestStart(this)
         cursorButton.isEnabled = false
         cursorButton.text = "Starting Cursor…"
     }
@@ -703,12 +787,18 @@ class MainActivity : Activity() {
         if (!::cursorButton.isInitialized) return
         val prefs = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
         val ready = CursorModeService.isActive(this)
+        val phase = prefs.getString(CursorModeService.KEY_PHASE, CursorModeService.PHASE_IDLE)
         cursorButton.text = when {
             ready -> "Disable Cursor"
-            prefs.getBoolean(CursorModeService.KEY_ACTIVE, false) -> "Starting Cursor…"
+            phase == CursorModeService.PHASE_STARTING -> "Cancel startup"
+            phase == CursorModeService.PHASE_STOPPING -> "Stopping Cursor…"
             else -> "Enable Cursor"
         }
-        cursorButton.isEnabled = ready || !prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)
+        cursorButton.isEnabled = ready || phase == CursorModeService.PHASE_STARTING ||
+            !prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)
+        if (::cursorStatus.isInitialized) {
+            cursorStatus.text = prefs.getString(CursorModeService.KEY_STATUS, "").orEmpty()
+        }
         val readiness = RecoveryReadiness.check(this)
         if (::recoveryStatus.isInitialized) {
             recoveryStatus.text = when (readiness) {

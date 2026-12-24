@@ -8,6 +8,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -25,6 +26,7 @@ class UhidBridge(
     @Volatile private var session: WadbSession? = null
     private val starting = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
+    private val processStopped = CountDownLatch(1)
     private val movementQueued = AtomicBoolean(false)
     private val pendingX = AtomicLong()
     private val pendingY = AtomicLong()
@@ -86,6 +88,7 @@ class UhidBridge(
                                     }
                                     UhidShellEvent.STOPPED -> {
                                         ready = false
+                                        processStopped.countDown()
                                     }
                                     UhidShellEvent.PROCESS_EXIT -> {
                                         val status = outputLine.substringAfter(':').trim().toIntOrNull()
@@ -199,13 +202,20 @@ class UhidBridge(
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        closeAndAwait()
+    }
+
+    fun closeAndAwait(): Boolean {
+        if (!closed.compareAndSet(false, true)) return processStopped.count == 0L
         if (activeBridge === this) activeBridge = null
-        val noLaunchOrCaptureInFlight = launchCaptureLock.tryLock()
-        if (noLaunchOrCaptureInFlight) {
-            launchCaptureLock.unlock()
-            runCatching { commandExecutor.submit { terminal?.sendLine("STOP") }.get(250, TimeUnit.MILLISECONDS) }
-        }
+        ready = false
+        val stopSent = runCatching {
+            launchCaptureLock.withLock {
+                commandExecutor.submit { terminal?.sendLine("STOP") }.get(1, TimeUnit.SECONDS)
+            }
+            true
+        }.getOrDefault(false)
+        val stopped = stopSent && runCatching { processStopped.await(2, TimeUnit.SECONDS) }.getOrDefault(false)
         val (opened, connected) = synchronized(lifecycleLock) {
             (terminal to session).also {
                 terminal = null
@@ -214,14 +224,14 @@ class UhidBridge(
         }
         runCatching { opened?.close() }
         runCatching { connected?.close() }
-        if (!noLaunchOrCaptureInFlight) {
-            onDiagnostic("Closed ADB transport during an in-flight launch or capture write; privileged process cleanup could not be confirmed.")
+        if (!stopped) {
+            onDiagnostic("UHID process did not confirm device cleanup after STOP; privileged process termination is required.")
         }
-        ready = false
         onCaptureState(false, "Cursor mode stopped.")
         starting.set(false)
         connectionExecutor.shutdownNow()
         commandExecutor.shutdownNow()
+        return stopped
     }
 
     companion object {

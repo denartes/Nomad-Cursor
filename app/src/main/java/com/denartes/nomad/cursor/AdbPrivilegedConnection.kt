@@ -1,6 +1,8 @@
 package com.denartes.nomad.cursor
 
 import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
 import com.trinadhthatakula.wadb.Wadb
 import com.trinadhthatakula.wadb.WadbSession
 import java.io.Closeable
@@ -55,14 +57,14 @@ class AdbPrivilegedConnection(
         )
     }
 
-    fun startDiscovery() {
+    fun startDiscovery(allowManualFallback: Boolean = true) {
         if (closed.get()) return
         if (!Wadb.isSupported()) {
             onStatus("Wireless debugging pairing requires Android 12 or later.")
             return
         }
         manualPairingPort = readManualPort(MANUAL_PAIRING_PORT)
-        manualConnectionPort = readManualPort(MANUAL_CONNECTION_PORT)
+        manualConnectionPort = if (allowManualFallback) readManualPort(MANUAL_CONNECTION_PORT) else null
         val generation = discoveryGeneration.incrementAndGet()
         pairingEndpoint = null
         connectionEndpoint = null
@@ -210,6 +212,40 @@ class AdbPrivilegedConnection(
             appendLine(result.stdout)
             appendLine("ADB shell stderr:")
             appendLine(result.stderr)
+        }
+    }
+
+    fun grantWirelessDebuggingManagement(onComplete: (Result<Unit>) -> Unit) {
+        if (appContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            onComplete(Result.success(Unit))
+            return
+        }
+        if (closed.get()) {
+            onComplete(Result.failure(IllegalStateException("Wireless debugging connection is closed.")))
+            return
+        }
+        worker.execute {
+            val result = runCatching {
+                val active = session ?: error("Wireless ADB shell is not connected.")
+                val grant = active.shell(
+                    "pm grant ${appContext.packageName} ${Manifest.permission.WRITE_SECURE_SETTINGS}"
+                )
+                check(grant.exitCode == 0) {
+                    "ADB shell could not grant WRITE_SECURE_SETTINGS: ${grant.stderr.ifBlank { grant.stdout }.take(500)}"
+                }
+                check(
+                    appContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
+                        PackageManager.PERMISSION_GRANTED
+                ) {
+                    "WRITE_SECURE_SETTINGS was not granted to Nomad Cursor."
+                }
+            }
+            result.exceptionOrNull()?.let {
+                DiagnosticLog.add(appContext, "Wireless debugging management permission setup failed: ${DiagnosticLog.throwable(it)}")
+            }
+            onComplete(result)
         }
     }
 
