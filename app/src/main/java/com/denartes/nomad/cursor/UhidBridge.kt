@@ -9,6 +9,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 class UhidBridge(
     context: Context,
@@ -18,6 +20,8 @@ class UhidBridge(
     private val appContext = context.applicationContext
     private val connectionExecutor = Executors.newSingleThreadExecutor()
     private val commandExecutor = Executors.newSingleThreadExecutor()
+    private val lifecycleLock = Any()
+    private val launchCaptureLock = ReentrantLock()
     @Volatile private var terminal: WadbTerminal? = null
     @Volatile private var session: WadbSession? = null
     private val starting = AtomicBoolean(false)
@@ -38,122 +42,178 @@ class UhidBridge(
         if (closed.get()) return
         this.captureSeconds = captureSeconds?.coerceIn(5, 30)
         connectionExecutor.execute {
+            var connectedSession: WadbSession? = null
+            var openedTerminal: WadbTerminal? = null
+            var readerStarted = false
             try {
                 val identityFingerprint = AdbPrivilegedConnection.requireUsableIdentity(appContext)
                 val connected = Wadb.connect(port, identityName = AdbPrivilegedConnection.IDENTITY)
-                session = connected
+                connectedSession = connected
+                synchronized(lifecycleLock) {
+                    if (closed.get()) {
+                        connected.close()
+                        starting.set(false)
+                        return@execute
+                    }
+                    session = connected
+                }
                 check(identityFingerprint == AdbPrivilegedConnection.requireUsableIdentity(appContext)) {
                     "The local ADB identity changed during connection."
                 }
                 val shellUid = connected.shell("id -u").stdout.trim()
                 check(shellUid == "2000") { "Expected paired Android shell UID 2000, got $shellUid." }
                 val opened = connected.openTerminal()
-                if (closed.get()) {
-                    opened.close()
-                    connected.close()
-                    session = null
-                    starting.set(false)
-                    return@execute
+                openedTerminal = opened
+                synchronized(lifecycleLock) {
+                    if (closed.get()) {
+                        opened.close()
+                        connected.close()
+                        session = null
+                        starting.set(false)
+                        return@execute
+                    }
+                    terminal = opened
                 }
-                terminal = opened
                 appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                     .putLong(KEY_ACTIVE_UNTIL, System.currentTimeMillis() + 120_000L).apply()
-                val apkPath = appContext.applicationInfo.sourceDir
-                val quotedPath = "'" + apkPath.replace("'", "'\\''") + "'"
-                opened.sendLine(
-                    "CLASSPATH=$quotedPath app_process /system/bin " +
-                        "com.denartes.nomad.cursor.UhidShellMain 2>&1; " +
-                        "status=\$?; echo UHID_PROCESS_EXIT:\$status"
-                )
-                onDiagnostic("Started experimental primary-display UHID service; awaiting readiness.")
                 Thread({
+                    var endDetail = "ADB terminal ended before the privileged process exit status was received."
+                    var processExitSeen = false
                     runCatching {
                         opened.output.bufferedReader().useLines { lines ->
                             lines.forEach { line ->
-                                onDiagnostic("UHID shell: ${line.take(1000)}")
-                                when {
-                                    line.contains("UHID_READY") -> {
+                                val outputLine = line.trimEnd('\r')
+                                onDiagnostic("UHID shell: ${outputLine.take(1000)}")
+                                when (UhidShellOutput.classify(outputLine)) {
+                                    UhidShellEvent.READY -> {
                                         ready = true
                                         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                                             .putLong(KEY_ACTIVE_UNTIL, System.currentTimeMillis() + 120_000L).apply()
                                         this.captureSeconds?.let { seconds ->
                                             runCatching {
-                                                val display = (appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
-                                                    .getDisplay(android.view.Display.DEFAULT_DISPLAY)
-                                                    ?: error("Primary display is unavailable.")
-                                                val displaySize = android.graphics.Point()
-                                                display.getRealSize(displaySize)
-                                                val pointer = appContext.getSharedPreferences(
-                                                    PointerSettings.PREFERENCES,
-                                                    Context.MODE_PRIVATE
-                                                )
-                                                val pointerSensitivity = pointer.getFloat(PointerSettings.POINTER_SENSITIVITY, 1f)
-                                                val scrollSensitivity = pointer.getFloat(PointerSettings.SCROLL_SENSITIVITY, 1f)
-                                                opened.sendLine(
-                                                    "CAPTURE $seconds ${displaySize.x} ${displaySize.y} " +
-                                                        "$pointerSensitivity $scrollSensitivity"
-                                                )
+                                                commandExecutor.execute capture@{
+                                                    runCatching {
+                                                        if (closed.get() || terminal !== opened) return@capture
+                                                        val display = (appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
+                                                            .getDisplay(android.view.Display.DEFAULT_DISPLAY)
+                                                            ?: error("Primary display is unavailable.")
+                                                        val displaySize = android.graphics.Point()
+                                                        display.getRealSize(displaySize)
+                                                        val pointer = appContext.getSharedPreferences(
+                                                            PointerSettings.PREFERENCES,
+                                                            Context.MODE_PRIVATE
+                                                        )
+                                                        val pointerSensitivity = pointer.getFloat(PointerSettings.POINTER_SENSITIVITY, 1f)
+                                                        val scrollSensitivity = pointer.getFloat(PointerSettings.SCROLL_SENSITIVITY, 1f)
+                                                        launchCaptureLock.withLock {
+                                                            if (closed.get() || terminal !== opened) return@capture
+                                                            opened.sendLine(
+                                                                "CAPTURE $seconds ${displaySize.x} ${displaySize.y} " +
+                                                                    "$pointerSensitivity $scrollSensitivity"
+                                                            )
+                                                        }
+                                                    }.onFailure {
+                                                        if (!closed.get() && session === connected) {
+                                                            onDiagnostic("Could not request system touch capture: ${DiagnosticLog.throwable(it)}")
+                                                            onCaptureState(false, it.message)
+                                                        }
+                                                    }
+                                                }
                                             }.onFailure {
-                                                onDiagnostic("Could not request system touch capture: ${DiagnosticLog.throwable(it)}")
-                                                onCaptureState(false, it.message)
+                                                if (!closed.get()) {
+                                                    onDiagnostic("Could not schedule system touch capture: ${DiagnosticLog.throwable(it)}")
+                                                    onCaptureState(false, it.message)
+                                                }
                                             }
                                         }
                                     }
-                                    line.contains("CAPTURE_READY") -> {
+                                    UhidShellEvent.CAPTURE_READY -> {
                                         captureReady = true
                                         onCaptureState(true, null)
                                     }
-                                    line.contains("CAPTURE_ERROR") -> {
+                                    UhidShellEvent.CAPTURE_ERROR -> {
                                         captureReady = false
-                                        onCaptureState(false, line.substringAfter("CAPTURE_ERROR|").take(1000))
+                                        onCaptureState(false, "Input capture failed: ${outputLine.substringAfter("CAPTURE_ERROR|").take(1000)}")
                                     }
-                                    line.contains("CAPTURE_WATCHDOG_EXPIRED") -> {
+                                    UhidShellEvent.CAPTURE_EXPIRED -> {
                                         captureReady = false
                                         onCaptureState(false, "Timed input capture expired.")
                                     }
-                                    line.contains("UHID_STOPPED") || line.contains("UHID_ERROR") -> {
+                                    UhidShellEvent.ERROR -> {
                                         ready = false
                                         captureReady = false
-                                        onCaptureState(false, line.take(1000))
+                                        onCaptureState(false, "UHID initialization or processing failed: ${outputLine.substringAfter("UHID_ERROR|").take(1000)}")
                                         appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                                             .putLong(KEY_ACTIVE_UNTIL, 0).apply()
                                     }
-                                    line.contains("UHID_PROCESS_EXIT") -> {
+                                    UhidShellEvent.STOPPED -> {
                                         ready = false
                                         captureReady = false
-                                        onCaptureState(false, "Privileged UHID process exited.")
-                                        runCatching { opened.close() }
-                                        runCatching { connected.close() }
                                     }
+                                    UhidShellEvent.PROCESS_EXIT -> {
+                                        val status = outputLine.substringAfter(':').trim().toIntOrNull()
+                                        endDetail = "Privileged UHID process exited; status=${status ?: "unparseable"}."
+                                        processExitSeen = true
+                                        throw IllegalStateException(endDetail)
+                                    }
+                                    UhidShellEvent.OTHER -> Unit
                                 }
                             }
                         }
-                    }.onFailure { onDiagnostic("UHID terminal reader failed: ${DiagnosticLog.throwable(it)}") }
+                    }.onFailure {
+                        if (!closed.get() && !processExitSeen) {
+                            endDetail = "ADB terminal transport/read failure before process exit status: ${it.javaClass.simpleName}: ${it.message ?: "no detail"}."
+                            onDiagnostic("$endDetail ${DiagnosticLog.throwable(it)}")
+                        }
+                    }
                     ready = false
                     captureReady = false
-                    if (this.captureSeconds != null) onCaptureState(false, "Privileged input process disconnected.")
-                    starting.set(false)
-                    if (terminal === opened) terminal = null
-                    if (session === connected) session = null
+                    if (!closed.get()) {
+                        onDiagnostic(endDetail)
+                        if (this.captureSeconds != null) onCaptureState(false, endDetail)
+                    }
+                    synchronized(lifecycleLock) {
+                        if (terminal === opened) {
+                            terminal = null
+                            appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                                .putLong(KEY_ACTIVE_UNTIL, 0).apply()
+                        }
+                        if (session === connected) session = null
+                    }
                     runCatching { opened.close() }
                     runCatching { connected.close() }
+                    starting.set(false)
+                }, "nomad-cursor-uhid-output").apply { isDaemon = true; start() }
+                readerStarted = true
+                val apkPath = appContext.applicationInfo.sourceDir
+                val quotedPath = "'" + apkPath.replace("'", "'\\''") + "'"
+                launchCaptureLock.withLock {
+                    if (closed.get() || terminal !== opened) return@execute
+                    opened.sendLine(
+                        "CLASSPATH=$quotedPath app_process /system/bin " +
+                            "com.denartes.nomad.cursor.UhidShellMain 2>&1; " +
+                            "status=\$?; echo UHID_PROCESS_EXIT:\$status"
+                    )
+                }
+                onDiagnostic("Sent privileged UHID launch command; awaiting process readiness.")
+            } catch (failure: Throwable) {
+                if (!closed.get() && (!readerStarted || session === connectedSession)) {
+                    if (this.captureSeconds != null) onCaptureState(false, DiagnosticLog.throwable(failure))
+                    onDiagnostic("Could not start UHID service: ${DiagnosticLog.throwable(failure)}")
+                }
+                if (!readerStarted) {
+                    ready = false
+                    captureReady = false
+                    synchronized(lifecycleLock) {
+                        if (terminal === openedTerminal) terminal = null
+                        if (session === connectedSession) session = null
+                    }
                     appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                         .putLong(KEY_ACTIVE_UNTIL, 0).apply()
-                }, "nomad-cursor-uhid-output").apply { isDaemon = true; start() }
-            } catch (failure: Throwable) {
-                ready = false
-                captureReady = false
-                if (this.captureSeconds != null) onCaptureState(false, DiagnosticLog.throwable(failure))
-                starting.set(false)
-                val opened = terminal
-                terminal = null
-                runCatching { opened?.close() }
-                val connected = session
-                session = null
-                runCatching { connected?.close() }
-                appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                    .putLong(KEY_ACTIVE_UNTIL, 0).apply()
-                onDiagnostic("Could not start UHID service: ${DiagnosticLog.throwable(failure)}")
+                }
+                runCatching { openedTerminal?.close() }
+                runCatching { connectedSession?.close() }
+                if (!readerStarted) starting.set(false)
             }
         }
     }
@@ -203,11 +263,22 @@ class UhidBridge(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        runCatching { commandExecutor.submit { terminal?.sendLine("STOP") }.get(250, TimeUnit.MILLISECONDS) }
-        runCatching { terminal?.close() }
-        runCatching { session?.close() }
-        terminal = null
-        session = null
+        val noLaunchOrCaptureInFlight = launchCaptureLock.tryLock()
+        if (noLaunchOrCaptureInFlight) {
+            launchCaptureLock.unlock()
+            runCatching { commandExecutor.submit { terminal?.sendLine("STOP") }.get(250, TimeUnit.MILLISECONDS) }
+        }
+        val (opened, connected) = synchronized(lifecycleLock) {
+            (terminal to session).also {
+                terminal = null
+                session = null
+            }
+        }
+        runCatching { opened?.close() }
+        runCatching { connected?.close() }
+        if (!noLaunchOrCaptureInFlight) {
+            onDiagnostic("Closed ADB transport during an in-flight launch or capture write; privileged watchdogs remain active.")
+        }
         ready = false
         captureReady = false
         if (captureSeconds != null) onCaptureState(false, "Cursor test stopped.")

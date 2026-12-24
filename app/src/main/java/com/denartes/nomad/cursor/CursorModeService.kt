@@ -88,7 +88,7 @@ class CursorModeService : Service() {
         }
         startForegroundCompat(notification("Starting 30-second system cursor test…"))
         handler.postDelayed(recoveryWatchdog, 1_000L)
-        startWatchdog = Runnable { stopMode("Cursor test did not initialize before its watchdog expired.") }
+        startWatchdog = Runnable { stopMode("Privileged process readiness timed out before input capture became ready.") }
             .also { handler.postDelayed(it, START_TIMEOUT_MS) }
         bridge = UhidBridge(
             this,

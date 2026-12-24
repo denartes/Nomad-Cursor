@@ -58,6 +58,35 @@ Diagnostics are available in-app and can be copied to clipboard. Device testing 
 
 Do not treat untested items as validated. The APK has not been tested on physical hardware by the build pipeline.
 
+## Privileged UHID terminal lifecycle
+
+The immediate closed-socket failure is explained by the former `UhidBridge` output
+parser: WADB 1.0.2 opens a PTY whose output includes echoed input
+(`WadbSession.openTerminal` and `WadbTerminal` in the
+[published sources](https://repo.maven.apache.org/maven2/com/trinadhthatakula/wadb/1.0.2/wadb-1.0.2-sources.jar)).
+The echoed launch command itself contains `UHID_PROCESS_EXIT:`, so matching that
+text anywhere in a line caused Cursor to close the terminal and its owning
+session. This is a source-level diagnosis; the resulting fix still needs device
+verification and does not establish whether `app_process` or UHID initialized.
+
+As in Nomad DEX's
+[`AdbPrivilegedConnection.connectToShell` and `ensureConnected`](https://github.com/denartes/Nomad-DEX/blob/3c45660daf1ed8a62a6639f02aeb96185069c6a8/app/src/main/java/com/denartes/nomad/dex/AdbPrivilegedConnection.kt#L377-L466),
+Cursor verifies the shell UID on the session, keeps the session and terminal
+alive, starts the output reader before sending the command, and recognizes an
+exit marker only at the start of an output line. WADB's successful `shell()`
+does not close the session; closing the terminal does. The main activity's
+connection and health checks use a separate session from `UhidBridge`, which is
+owned by the cursor service or trackpad activity and closed when its owner
+stops. Cursor uses its UHID protocol and timed capture watchdog rather than
+DEX's DeX `ShellEntry` protocol and 15-second service-readiness wait. Cursor's
+20-second capture-start watchdog and independent 30-second capture limit are
+unchanged. Diagnostics distinguish an observed process-exit marker, terminal
+transport/read failure, readiness timeout, and reported UHID initialization or
+processing errors; a closed terminal alone is not proof of process exit. If a
+launch or capture write is already in flight when stopped, Cursor closes the
+transport instead of waiting for that write before stopping; the privileged
+watchdogs remain the fallback and must be verified on-device.
+
 ## Wireless debugging source parity
 
 The Wireless debugging subsystem was ported against Nomad DEX `main` commit
