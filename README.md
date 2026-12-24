@@ -8,14 +8,12 @@ Nomad Cursor is an experimental Android application for investigating a phone-as
 - Wireless debugging setup, notification pairing and ADB reconnection adapted from Nomad DEX.
 - Capability diagnostics for shell access, `/dev/uhid`, Android input command availability and API level.
 - An in-app gesture test surface. With a paired shell connection it attempts an experimental UHID mouse on the primary display (display ID 0); device recognition and pointer routing are firmware-dependent and must be confirmed on-device.
-- A time-limited AccessibilityService motion observation experiment for API 34+. It requests touchscreen and mouse motion events and logs source/action information.
+- A time-limited AccessibilityService recovery service. The cursor test temporarily requests touchscreen motion events on API 34+; mouse-source events are excluded.
 - An explicitly started, 10-second full-screen overlay capture prototype. It consumes touches and visibly covers apps to test one rootless alternative; it does not promise mouse pass-through.
-- An opt-in, 30-second system-wide cursor test. ADB shell creates the UHID mouse and requests Android's hidden `InputManagerGlobal.monitorGestureInput` for display 0; `InputMonitor.pilferPointers` cancels the underlying app's physical touchscreen gesture. Captured physical touch is translated through the reused trackpad state machine to relative UHID mouse reports. Mouse-source events are not pilfered or sent back through gesture processing.
-- The cursor test requires enabling Nomad Cursor's accessibility service first; it filters the independent Volume Up + Volume Down one-second emergency chord. The shell process has its own 30-second watchdog, destroys the UHID device and closes its input monitor. The app also shows a persistent stop notification and exposes a Quick Settings start/stop tile.
+- An opt-in, 30-second system-wide cursor test. Android's AccessibilityService motion-event source API temporarily intercepts touchscreen input; physical touch is translated through the reused trackpad state machine to relative UHID mouse reports. Mouse-source events are not requested or sent through gesture processing.
+- The cursor test requires enabling Nomad Cursor's accessibility service first; it intercepts touch only while cursor mode is active and filters the independent Volume Up + Volume Down one-second emergency chord. The privileged process has its own watchdog and destroys the UHID device. The app also shows a persistent stop notification and exposes a Quick Settings start/stop tile.
 
-**Runtime permission detail:** Android 15 `InputManagerService.monitorGestureInput()` checks `android.permission.MONITOR_INPUT`; pointer pilfering is also permission-gated. AOSP declares `MONITOR_INPUT` as `signature|recents`, so an ordinary app cannot obtain it. Nomad Cursor attempts the actual APIs from its locally authenticated ADB shell process and records the exact runtime exception if Samsung does not grant the shell this permission. This Samsung-specific grant and event routing require your on-device test; the activation control is not disabled in advance.
-
-The accessibility motion callback remains observation-only; it is not used as the interception backend. The full-screen overlay remains a separate disruptive experiment and is not used by cursor mode. The UHID backend and DEX-derived gesture controller are reused, with primary-display dimensions passed at runtime rather than assuming a DeX display.
+The accessibility motion-event callback is used as the interception backend only during cursor mode. Android removes interception when sources are reset, the accessibility service disconnects, or the service process dies. A shell-side watchdog independently destroys the UHID device; app-side timeout and volume-key recovery also disable accessibility interception before stopping the UHID process. The full-screen overlay remains a separate disruptive experiment and is not used by cursor mode. Event routing, native mouse behavior and restoration still require physical-device verification.
 
 ## Setup and initial device test
 
@@ -24,10 +22,10 @@ The accessibility motion callback remains observation-only; it is not used as th
 3. Tap **Set up Wireless debugging**. Nomad Cursor opens Android **Developer options** (not Samsung Connections) when setup needs it. Enable Wireless debugging and open **Pair device with pairing code**; discovery continues while Settings is open. When Android advertises the pairing service, Nomad Cursor posts its pairing-code notification automatically. Enter the six-digit code in the notification action.
 4. An existing Keystore identity is authenticated and reconnected automatically when the connection endpoint is discovered. Developer diagnostics has the capability probe and DEX-style manual connection-port fallback. Long-press the Wireless debugging control or choose **Re-pair Wireless debugging** in diagnostics to explicitly pair again.
 5. Review and copy diagnostics. They include build fingerprint, shell identity, command/API availability and full exception text, but do not log the pairing code or ADB identity.
-6. Enable “Nomad Cursor recovery” in Accessibility settings when prompted; this is required for the independent hardware-key stop. The optional timed motion-observation button only records events and does not intercept them.
+6. Enable “Nomad Cursor recovery” in Accessibility settings when prompted; this is required for the independent hardware-key stop. The optional timed recovery window arms its own expiry without intercepting input.
 7. Open the trackpad gesture test to validate UHID mouse creation separately. Test cursor appearance, movement and cleanup.
 8. For the overlay experiment only, grant “Display over other apps”, start the explicitly labeled 10-second test, and verify touches are consumed, mouse source behavior is recorded, and the overlay is removed. Do not run this while unsaved work is open.
-9. Enable “Nomad Cursor recovery” in Accessibility settings. Return to the app; the **Enable Cursor (30-second test)** control and Quick Settings tile can start the experiment. Touchscreen gestures should pilot the underlying app's touch stream and produce native UHID mouse input. Hold Volume Up + Volume Down together for one second to stop independently; the test also ends automatically after 30 seconds. The notification and tile provide additional stop actions.
+9. Enable “Nomad Cursor recovery” in Accessibility settings. Return to the app; the **Enable Cursor (30-second test)** control and Quick Settings tile can start the experiment. Physical touchscreen events should be withheld from underlying apps and translated to native UHID mouse input. Hold Volume Up + Volume Down together for one second to stop independently; the test also ends automatically after 30 seconds. The notification and tile provide additional stop actions.
 
 Wireless debugging should only be enabled on a network you trust. Re-pair if authorization is revoked or app data is cleared. Pairing is local; no remote service is used.
 
@@ -37,11 +35,9 @@ The gesture state machine is adapted from Nomad DEX's `TrackpadController`. It s
 
 ## Interception investigation
 
-Android 14 added `AccessibilityServiceInfo.setMotionEventSources`; this project requests touchscreen and mouse sources for diagnostics only. The API callback supplies a `MotionEvent` but has no return value to consume it.
+Android 14 added `AccessibilityServiceInfo.setMotionEventSources` and `FLAG_SEND_MOTION_EVENTS`. During cursor mode, the accessibility service requests only `InputDevice.SOURCE_TOUCHSCREEN`; Android routes those physical touchscreen motion events to `onMotionEvent` instead of underlying applications. The callback has no consume return value because the requested source events are intercepted by the framework. Cursor-generated UHID events use `SOURCE_MOUSE`, which is deliberately not requested, avoiding an accessibility feedback loop.
 
-Cursor mode calls Android's hidden `InputManagerGlobal.monitorGestureInput(name, 0)`, receives the monitor channel with `InputEventReceiver`, then calls `InputMonitor.pilferPointers()` for touchscreen-source `ACTION_DOWN`. This cancels the foreground window's original gesture while the monitor processes the physical touch. Motion events whose source is `SOURCE_MOUSE` are finished unhandled and never enter the trackpad state machine, preventing UHID feedback loops.
-
-In Android 15 AOSP, `InputManagerService.monitorGestureInput()` checks `MONITOR_INPUT`, declared with `signature|recents` protection. The app manifest cannot grant this to a normal app. The test deliberately attempts the operation as the authenticated ADB shell UID and records `SecurityException`, binder failures, or API/linkage errors in diagnostics. A Samsung shell grant may differ. If the monitor is denied or fails, mode stops and restores UHID; if it is granted, a shell-side 30-second watchdog closes the receiver and UHID device. Accessibility `dispatchGesture` and a fullscreen overlay are not used as substitutes.
+This replaces the unsupported `InputManagerGlobal.monitorGestureInput` / `InputMonitor.pilferPointers` path, which failed on Android 15 with `Requires MONITOR_INPUT permission`. Cursor mode reports accessibility-capture failures separately from privileged UHID initialization failures. Touch-source routing, event exclusion and restoration behavior must be confirmed on the target Samsung firmware; the API does not guarantee application-specific behavior such as Parsec compatibility.
 
 ## Diagnostics and manual checklist
 
@@ -50,7 +46,7 @@ Diagnostics are available in-app and can be copied to clipboard. Device testing 
 - Wireless debugging discovery, local pairing, reconnect and revoked authorization.
 - Shell UID, `app_process`, `/dev/uhid` accessibility and UHID device recognition.
 - Primary display native cursor visibility, movement, left/right click, double-click, drag, scroll and held-button cleanup.
-- Confirm `MONITOR_INPUT` permission result, touchscreen `ACTION_DOWN` pilfering, original app cancellation, touch-to-mouse behavior, and that UHID mouse events are not re-captured.
+- Confirm touchscreen events are withheld from the foreground app, touch-to-mouse behavior, and that UHID mouse events are not re-captured.
 - Volume Up + Volume Down one-second emergency chord, notification stop, Quick Settings stop, automatic 30-second recovery, and normal touchscreen restoration.
 - Overlay touch consumption, mouse behavior while covered, auto-removal and Quick Settings emergency stop.
 - Screen/app switching, screen lock/unlock, rotation, service termination and wireless debugging disconnect.

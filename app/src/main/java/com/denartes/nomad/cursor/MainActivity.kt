@@ -715,7 +715,7 @@ class MainActivity : Activity() {
         cursorButton.isEnabled = true
         cursorExplanation.text = when (RecoveryReadiness.check(this)) {
             RecoveryStatus.READY ->
-                "Experimental system-wide capture · stops automatically after 30 seconds. Emergency stop: hold Volume Up and Volume Down together for one second."
+                "Touchscreen-only interception with native UHID mouse · stops automatically after 30 seconds. Emergency stop: hold Volume Up and Volume Down together for one second."
             RecoveryStatus.DISABLED ->
                 "Enable Nomad Cursor recovery in Accessibility settings before starting. Emergency stop: hold Volume Up and Volume Down together for one second."
             RecoveryStatus.CONNECTING ->

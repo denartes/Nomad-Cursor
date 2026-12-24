@@ -90,31 +90,43 @@ class CursorModeService : Service() {
         handler.postDelayed(recoveryWatchdog, 1_000L)
         startWatchdog = Runnable { stopMode("Privileged process readiness timed out before input capture became ready.") }
             .also { handler.postDelayed(it, START_TIMEOUT_MS) }
-        bridge = UhidBridge(
+        val activeBridge = UhidBridge(
             this,
             onDiagnostic = { message -> DiagnosticLog.add(this, message) },
-            onCaptureState = { ready, detail ->
-                handler.post {
-                    if (stopping) return@post
-                    if (ready) {
-                        startWatchdog?.let(handler::removeCallbacks)
-                        startWatchdog = null
-                        prefs.edit()
-                            .putBoolean(KEY_READY, true)
-                            .putLong(KEY_DEADLINE, SystemClock.elapsedRealtime() + seconds * 1000L)
-                            .apply()
-                        getSystemService(NotificationManager::class.java)
-                            .notify(NOTIFICATION_ID, notification("Experimental cursor active · auto-stops in $seconds seconds."))
-                        activeWatchdog = Runnable {
-                            stopMode("Timed cursor test expired.")
-                        }.also { handler.postDelayed(it, seconds * 1000L) }
-                    } else {
-                        stopMode(detail?.let { "Cursor test stopped: ${it.take(400)}" } ?: "Cursor test stopped.")
+            onCaptureState = { shellReady, detail ->
+                if (!shellReady) {
+                    handler.post {
+                        if (!stopping) stopMode(detail?.let { "Cursor test stopped: ${it.take(400)}" } ?: "Cursor test stopped.")
+                    }
+                } else {
+                    MotionObservationService.activateCursorCapture { activated ->
+                        handler.post {
+                            if (stopping) return@post
+                            activated.onFailure {
+                                DiagnosticLog.add(this, "Accessibility input capture failed after UHID initialization: ${DiagnosticLog.throwable(it)}")
+                                stopMode("Touchscreen input capture failed: ${FailureDetails.describe("Accessibility capture", it)}")
+                            }.onSuccess {
+                                startWatchdog?.let(handler::removeCallbacks)
+                                startWatchdog = null
+                                prefs.edit()
+                                    .putBoolean(KEY_READY, true)
+                                    .putLong(KEY_DEADLINE, SystemClock.elapsedRealtime() + seconds * 1000L)
+                                    .apply()
+                                getSystemService(NotificationManager::class.java)
+                                    .notify(NOTIFICATION_ID, notification("Experimental cursor active · auto-stops in $seconds seconds."))
+                                activeWatchdog = Runnable {
+                                    stopMode("Timed cursor test expired.")
+                                }.also { handler.postDelayed(it, seconds * 1000L) }
+                            }
+                        }
                     }
                 }
             }
-        ).also { it.start(port, seconds) }
-        DiagnosticLog.add(this, "Started time-limited system input capture request on primary display; maximum duration=$seconds seconds.")
+        )
+        bridge = activeBridge
+        UhidBridge.setActive(activeBridge)
+        activeBridge.start(port, seconds)
+        DiagnosticLog.add(this, "Started privileged UHID startup; accessibility touchscreen capture will activate only after both readiness checks pass. Maximum duration=$seconds seconds.")
     }
 
     private fun stopMode(reason: String) {
@@ -130,6 +142,8 @@ class CursorModeService : Service() {
         val prefs = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
         val wasActive = prefs.getBoolean(KEY_ACTIVE, false)
         val storedPort = prefs.getInt(KEY_PORT, 0)
+        MotionObservationService.deactivateCursorCapture(reason)
+        UhidBridge.setActive(null)
         oldBridge?.close()
         if (oldBridge == null && wasActive && storedPort in 1..65535) {
             emergencyWorker.execute {
@@ -196,6 +210,8 @@ class CursorModeService : Service() {
         startWatchdog?.let(handler::removeCallbacks)
         activeWatchdog?.let(handler::removeCallbacks)
         handler.removeCallbacks(recoveryWatchdog)
+        MotionObservationService.deactivateCursorCapture("Cursor mode service destroyed.")
+        UhidBridge.setActive(null)
         bridge?.close()
         bridge = null
         getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()

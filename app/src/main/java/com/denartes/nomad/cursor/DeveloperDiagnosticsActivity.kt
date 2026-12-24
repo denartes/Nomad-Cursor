@@ -73,7 +73,7 @@ class DeveloperDiagnosticsActivity : Activity() {
         }
         button(content, "Configure Wireless debugging port fallbacks") { editPortFallbacks() }
         button(content, "Open trackpad gesture test") { startActivity(Intent(this, TrackpadActivity::class.java)) }
-        button(content, "Enable timed motion observation (30 s)") {
+        button(content, "Arm timed recovery window (30 s)") {
             MotionObservationService.start(this, 30)
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
@@ -105,10 +105,10 @@ class DeveloperDiagnosticsActivity : Activity() {
         content.addView(TextView(this).apply {
             text = """
                 Trackpad test attempts native UHID mouse output on display 0 through the paired ADB shell.
-                Accessibility motion events (API 34+) are observe-only here: Android gives onMotionEvent no consume result. Do not treat this mode as system-wide interception.
+                Cursor mode uses Android 14+ accessibility motion-source interception for touchscreen input only. Mouse sources are excluded to avoid recapturing UHID-generated events.
                 The explicitly started overlay prototype consumes touch events and covers the screen. Mouse pass-through is unverified; use it only for the 10-second test. The Quick Settings tile stops it.
-                The main-screen timed test uses InputManagerGlobal.monitorGestureInput on display 0 and InputMonitor.pilferPointers for touchscreen-source events; mouse-source events are left alone. InputManagerService checks MONITOR_INPUT for monitor creation and pointer pilfering. Samsung permission denials are logged with the thrown exception.
-                The cursor test is opt-in and limited to 30 seconds. Enable this accessibility service first; holding Volume Up and Volume Down together for one second requests an independent ADB shell-process stop. If that path is unavailable, the shell-side timeout destroys the UHID device and closes its input monitor.
+                The main-screen timed test enables touchscreen capture only after UHID and its privileged watchdog are ready. Accessibility capture failure is reported separately from UHID initialization failure.
+                The cursor test is opt-in and limited to 30 seconds. Enable this accessibility service first; holding Volume Up and Volume Down together for one second requests an independent ADB shell-process stop and disables accessibility interception. The privileged timeout destroys the UHID device.
             """.trimIndent()
             textSize = 14f
         })
@@ -169,7 +169,7 @@ class DeveloperDiagnosticsActivity : Activity() {
                         runCatching {
                             val managerClass = Class.forName("android.hardware.input.InputManager")
                             val monitor = managerClass.methods.firstOrNull { it.name == "monitorGestureInput" }
-                            appendLine("Runtime hidden monitorGestureInput reflection=${monitor?.toGenericString() ?: "not exposed"}")
+                            appendLine("Legacy hidden monitorGestureInput reflection=${monitor?.toGenericString() ?: "not exposed"}")
                         }.onFailure { appendLine("Hidden InputManager API reflection failed: ${DiagnosticLog.throwable(it)}") }
                         runCatching {
                             val manager = Class.forName("android.hardware.input.InputManagerGlobal")

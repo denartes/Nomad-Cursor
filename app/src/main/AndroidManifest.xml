@@ -60,6 +60,7 @@
         <service
             android:name=".CursorModeService"
             android:exported="false"
+            android:process=":recovery"
             android:foregroundServiceType="dataSync" />
         <service
             android:name=".OverlayCaptureService"

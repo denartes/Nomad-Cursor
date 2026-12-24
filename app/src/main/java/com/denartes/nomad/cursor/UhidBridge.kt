@@ -1,7 +1,6 @@
 package com.denartes.nomad.cursor
 
 import android.content.Context
-import android.hardware.display.DisplayManager
 import com.trinadhthatakula.wadb.Wadb
 import com.trinadhthatakula.wadb.WadbSession
 import com.trinadhthatakula.wadb.WadbTerminal
@@ -55,6 +54,7 @@ class UhidBridge(
                         starting.set(false)
                         return@execute
                     }
+
                     session = connected
                 }
                 check(identityFingerprint == AdbPrivilegedConnection.requireUsableIdentity(appContext)) {
@@ -94,50 +94,36 @@ class UhidBridge(
                                                 commandExecutor.execute capture@{
                                                     runCatching {
                                                         if (closed.get() || terminal !== opened) return@capture
-                                                        val display = (appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
-                                                            .getDisplay(android.view.Display.DEFAULT_DISPLAY)
-                                                            ?: error("Primary display is unavailable.")
-                                                        val displaySize = android.graphics.Point()
-                                                        display.getRealSize(displaySize)
-                                                        val pointer = appContext.getSharedPreferences(
-                                                            PointerSettings.PREFERENCES,
-                                                            Context.MODE_PRIVATE
-                                                        )
-                                                        val pointerSensitivity = pointer.getFloat(PointerSettings.POINTER_SENSITIVITY, 1f)
-                                                        val scrollSensitivity = pointer.getFloat(PointerSettings.SCROLL_SENSITIVITY, 1f)
                                                         launchCaptureLock.withLock {
                                                             if (closed.get() || terminal !== opened) return@capture
-                                                            opened.sendLine(
-                                                                "CAPTURE $seconds ${displaySize.x} ${displaySize.y} " +
-                                                                    "$pointerSensitivity $scrollSensitivity"
-                                                            )
+                                                                    opened.sendLine("ARM_TIMEOUT $seconds")
                                                         }
                                                     }.onFailure {
                                                         if (!closed.get() && session === connected) {
-                                                            onDiagnostic("Could not request system touch capture: ${DiagnosticLog.throwable(it)}")
+                                                            onDiagnostic("Could not arm privileged cursor watchdog: ${DiagnosticLog.throwable(it)}")
                                                             onCaptureState(false, it.message)
                                                         }
                                                     }
                                                 }
                                             }.onFailure {
                                                 if (!closed.get()) {
-                                                    onDiagnostic("Could not schedule system touch capture: ${DiagnosticLog.throwable(it)}")
+                                                    onDiagnostic("Could not schedule the privileged cursor watchdog: ${DiagnosticLog.throwable(it)}")
                                                     onCaptureState(false, it.message)
                                                 }
                                             }
                                         }
                                     }
-                                    UhidShellEvent.CAPTURE_READY -> {
+                                    UhidShellEvent.CURSOR_TIMER_ARMED -> {
                                         captureReady = true
                                         onCaptureState(true, null)
                                     }
-                                    UhidShellEvent.CAPTURE_ERROR -> {
+                                    UhidShellEvent.CURSOR_TIMER_ERROR -> {
                                         captureReady = false
-                                        onCaptureState(false, "Input capture failed: ${outputLine.substringAfter("CAPTURE_ERROR|").take(1000)}")
+                                        onCaptureState(false, "Privileged cursor watchdog setup failed: ${outputLine.substringAfter("CURSOR_TIMER_ERROR|").take(1000)}")
                                     }
-                                    UhidShellEvent.CAPTURE_EXPIRED -> {
+                                    UhidShellEvent.CURSOR_WATCHDOG_EXPIRED -> {
                                         captureReady = false
-                                        onCaptureState(false, "Timed input capture expired.")
+                                        onCaptureState(false, "Privileged cursor watchdog expired.")
                                     }
                                     UhidShellEvent.ERROR -> {
                                         ready = false
@@ -263,6 +249,7 @@ class UhidBridge(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        if (activeBridge === this) activeBridge = null
         val noLaunchOrCaptureInFlight = launchCaptureLock.tryLock()
         if (noLaunchOrCaptureInFlight) {
             launchCaptureLock.unlock()
@@ -290,6 +277,16 @@ class UhidBridge(
     }
 
     companion object {
+        @Volatile private var activeBridge: UhidBridge? = null
+
+        internal fun setActive(bridge: UhidBridge?) {
+            activeBridge = bridge
+        }
+
+        internal fun performActive(action: PointerAction) {
+            activeBridge?.perform(action)
+        }
+
         const val PREFS = "uhid_experiment"
         const val KEY_ACTIVE_UNTIL = "active_until"
     }
