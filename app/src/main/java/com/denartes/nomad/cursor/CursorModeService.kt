@@ -619,7 +619,7 @@ class CursorModeService : Service() {
             }
         }
 
-        fun runtimeSnapshot(context: android.content.Context): CursorRuntimeSnapshot =
+        internal fun runtimeSnapshot(context: android.content.Context): CursorRuntimeSnapshot =
             runCatching {
                 val bundle = context.contentResolver.call(
                     android.net.Uri.parse("content://${context.packageName}.recovery-status"),
@@ -635,7 +635,7 @@ class CursorModeService : Service() {
                 CursorRuntimeSnapshot(CursorRuntimeState.DISABLING, "Cursor state is unavailable.")
             }
 
-        fun runtimeState(context: android.content.Context): CursorRuntimeState =
+        internal fun runtimeState(context: android.content.Context): CursorRuntimeState =
             runtimeSnapshot(context).state
 
     }
