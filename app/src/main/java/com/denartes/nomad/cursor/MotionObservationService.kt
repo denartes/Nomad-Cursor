@@ -3,6 +3,7 @@ package com.denartes.nomad.cursor
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.os.Handler
+import android.os.HandlerThread
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.InputDevice
