@@ -26,7 +26,7 @@ class CursorModeService : Service() {
     private var connectionAttemptRunning = false
     private var connectingPort = 0
     private var activePort = 0
-    private var restartRequested = false
+    private var lastStartId = 0
     private var awaitingWirelessShutdown = false
     private var pendingStopReason: String? = null
     private var wirelessShutdownWatchdog: Runnable? = null
@@ -48,13 +48,16 @@ class CursorModeService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         when (intent?.action) {
             ACTION_STOP -> {
-                restartRequested = false
                 stopMode("Cursor mode stopped.")
             }
             ACTION_START -> {
-                if (stopping) restartRequested = true else startMode()
+                if (runtimeSnapshotInProcess(this).state == CursorRuntimeState.ENABLING) {
+                    if (stopping) stopping = false
+                    startMode()
+                }
             }
             else -> stopSelf(startId)
         }
@@ -100,20 +103,26 @@ class CursorModeService : Service() {
             failStart("Cursor mode could not record the manual Wireless debugging fallback.")
             return
         }
-        starting = true
         stopping = false
         connectionAttemptRunning = false
         connectingPort = 0
         val generation = ++startupGeneration
         val prefs = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
-        val saved = prefs.edit()
-            .putBoolean(KEY_ACTIVE, true)
-            .putBoolean(KEY_READY, false)
-            .putString(KEY_PHASE, PHASE_STARTING)
-            .putString(KEY_STATUS, "Starting Wireless debugging…")
-            .putInt(KEY_PORT, 0)
-            .putInt(KEY_BOOT_COUNT, MotionObservationService.bootCount(this))
-            .commit()
+        val saved = synchronized(runtimeStateLock) {
+            if (CursorRuntimeState.fromPhase(prefs.getString(KEY_PHASE, PHASE_IDLE)) !=
+                CursorRuntimeState.ENABLING
+            ) return
+            val committed = prefs.edit()
+                .putBoolean(KEY_ACTIVE, true)
+                .putBoolean(KEY_READY, false)
+                .putString(KEY_PHASE, PHASE_STARTING)
+                .putString(KEY_STATUS, "Starting Wireless debugging…")
+                .putInt(KEY_PORT, 0)
+                .putInt(KEY_BOOT_COUNT, MotionObservationService.bootCount(this))
+                .commit()
+            if (committed) starting = true
+            committed
+        }
         if (!saved) {
             starting = false
             failStart("Cursor mode could not start: recovery state could not be saved.")
@@ -233,11 +242,23 @@ class CursorModeService : Service() {
                                             startWatchdog?.let(handler::removeCallbacks)
                                             startWatchdog = null
                                             runtimeActive = true
-                                            getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
-                                                .putBoolean(KEY_READY, true)
-                                                .putString(KEY_PHASE, PHASE_ACTIVE)
-                                                .putString(KEY_STATUS, "Cursor enabled.")
-                                                .apply()
+                                            val activeStateSaved = synchronized(runtimeStateLock) {
+                                                if (CursorRuntimeState.fromPhase(
+                                                        getSharedPreferences(PREFERENCES, MODE_PRIVATE)
+                                                            .getString(KEY_PHASE, PHASE_IDLE)
+                                                    ) != CursorRuntimeState.ENABLING
+                                                ) return@synchronized false
+                                                getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
+                                                    .putBoolean(KEY_READY, true)
+                                                    .putString(KEY_PHASE, PHASE_ACTIVE)
+                                                    .putString(KEY_STATUS, "Cursor enabled.")
+                                                    .commit()
+                                            }
+                                            if (!activeStateSaved) {
+                                                runtimeActive = false
+                                                stopMode("Cursor mode stopped before activation completed.")
+                                                return@post
+                                            }
                                             getSystemService(NotificationManager::class.java)
                                                 .notify(
                                                     NOTIFICATION_ID,
@@ -264,8 +285,6 @@ class CursorModeService : Service() {
         val wasStarting = starting
         starting = false
         startupGeneration++
-        runtimeActive = false
-        refreshTile()
         startWatchdog?.let(handler::removeCallbacks)
         handler.removeCallbacks(recoveryWatchdog)
         startWatchdog = null
@@ -275,11 +294,15 @@ class CursorModeService : Service() {
         val wasActive = prefs.getBoolean(KEY_ACTIVE, false)
         val storedPort = activePort.takeIf { it in 1..65535 }
             ?: prefs.getInt(KEY_PORT, 0)
-        prefs.edit()
-            .putBoolean(KEY_READY, false)
-            .putString(KEY_PHASE, PHASE_STOPPING)
-            .putString(KEY_STATUS, "Stopping cursor and restoring input…")
-            .apply()
+        synchronized(runtimeStateLock) {
+            prefs.edit()
+                .putBoolean(KEY_READY, false)
+                .putString(KEY_PHASE, PHASE_STOPPING)
+                .putString(KEY_STATUS, "Stopping cursor and restoring input…")
+                .commit()
+        }
+        runtimeActive = false
+        refreshTile()
         val processStopped = CursorShutdownOrder.stopInputThenDestroyDevice(
             stopInput = { MotionObservationService.deactivateCursorCapture(reason) },
             destroyDevice = {
@@ -365,12 +388,14 @@ class CursorModeService : Service() {
     }
 
     private fun finishStop(reason: String) {
-        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
-            .putBoolean(KEY_ACTIVE, false)
-            .putBoolean(KEY_READY, false)
-            .putString(KEY_PHASE, PHASE_IDLE)
-            .putString(KEY_STATUS, reason.take(180))
-            .apply()
+        synchronized(runtimeStateLock) {
+            getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
+                .putBoolean(KEY_ACTIVE, false)
+                .putBoolean(KEY_READY, false)
+                .putString(KEY_PHASE, PHASE_IDLE)
+                .putString(KEY_STATUS, reason.take(180))
+                .commit()
+        }
         runtimeActive = false
         refreshTile()
         getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
@@ -379,12 +404,16 @@ class CursorModeService : Service() {
             stopForeground(true)
         }
         DiagnosticLog.add(this, reason)
-        if (restartRequested) {
-            restartRequested = false
+        val shouldRestart = synchronized(runtimeStateLock) {
+            CursorRuntimeState.fromPhase(
+                getSharedPreferences(PREFERENCES, MODE_PRIVATE).getString(KEY_PHASE, PHASE_IDLE)
+            ) == CursorRuntimeState.ENABLING
+        }
+        if (shouldRestart) {
             stopping = false
             startMode()
         } else {
-            stopSelf()
+            stopSelfResult(lastStartId)
         }
     }
 
@@ -430,6 +459,7 @@ class CursorModeService : Service() {
     }
 
     override fun onDestroy() {
+        val wasStarting = starting
         startWatchdog?.let(handler::removeCallbacks)
         handler.removeCallbacks(recoveryWatchdog)
         wirelessShutdownWatchdog?.let(handler::removeCallbacks)
@@ -450,11 +480,16 @@ class CursorModeService : Service() {
         wirelessConnection = null
         if (safeToDisableWireless) WirelessDebuggingLifecycle(this).restoreIfOwned()
         else DiagnosticLog.add(this, "Wireless debugging left enabled because UHID cleanup could not be confirmed during service destruction.")
-        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
-            .putBoolean(KEY_ACTIVE, false)
-            .putBoolean(KEY_READY, false)
-            .putString(KEY_PHASE, PHASE_IDLE)
-            .apply()
+        synchronized(runtimeStateLock) {
+            val state = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
+            if (state.getString(KEY_PHASE, PHASE_IDLE) != PHASE_STARTING || wasStarting) {
+                state.edit()
+                    .putBoolean(KEY_ACTIVE, false)
+                    .putBoolean(KEY_READY, false)
+                    .putString(KEY_PHASE, PHASE_IDLE)
+                    .commit()
+            }
+        }
         runtimeActive = false
         refreshTile()
         emergencyWorker.shutdownNow()
@@ -481,44 +516,128 @@ class CursorModeService : Service() {
         private const val ENDPOINT_RETRY_MS = 1_500L
         private const val WIRELESS_SHUTDOWN_TIMEOUT_MS = 10_000L
         @Volatile internal var runtimeActive = false
+        private val runtimeStateLock = Any()
 
         fun requestStart(context: android.content.Context) {
-            val intent = Intent(context, CursorModeService::class.java)
-                .setAction(ACTION_START)
-            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
-            else context.startService(intent)
+            val appContext = context.applicationContext
+            callRuntimeController(appContext, RecoveryStatusProvider.METHOD_CURSOR_START)
         }
 
         fun requestStop(context: android.content.Context) {
-            context.startService(Intent(context, CursorModeService::class.java).setAction(ACTION_STOP))
+            val appContext = context.applicationContext
+            callRuntimeController(appContext, RecoveryStatusProvider.METHOD_CURSOR_STOP)
         }
 
-        fun isActive(context: android.content.Context): Boolean {
-            val prefs = context.getSharedPreferences(PREFERENCES, Service.MODE_PRIVATE)
-            if (!prefs.getBoolean(KEY_ACTIVE, false)) return false
-            val stale = prefs.getInt(KEY_BOOT_COUNT, -1) != MotionObservationService.bootCount(context)
-            if (stale) {
-                prefs.edit().putBoolean(KEY_ACTIVE, false).putBoolean(KEY_READY, false)
-                    .apply()
-                CursorTileService.refresh(context)
-                return false
-            }
-            if (!prefs.getBoolean(KEY_READY, false)) return false
-            val status = runCatching {
+        private fun callRuntimeController(context: android.content.Context, method: String) {
+            runCatching {
                 context.contentResolver.call(
+                    android.net.Uri.parse("content://${context.packageName}.recovery-status"),
+                    method,
+                    null,
+                    null
+                ) ?: error("Cursor lifecycle controller is unavailable.")
+            }.onFailure {
+                DiagnosticLog.add(context, "Cursor lifecycle request failed: ${DiagnosticLog.throwable(it)}")
+            }
+        }
+
+        internal fun requestStartInProcess(context: android.content.Context) {
+            val appContext = context.applicationContext
+            val prefs = appContext.getSharedPreferences(PREFERENCES, Service.MODE_PRIVATE)
+            val accepted = synchronized(runtimeStateLock) {
+                if (runtimeSnapshotInProcess(appContext).state != CursorRuntimeState.DISABLED) return
+                prefs.edit()
+                    .putBoolean(KEY_ACTIVE, true)
+                    .putBoolean(KEY_READY, false)
+                    .putString(KEY_PHASE, PHASE_STARTING)
+                    .putString(KEY_STATUS, "Starting cursor…")
+                    .putInt(KEY_BOOT_COUNT, MotionObservationService.bootCount(appContext))
+                    .commit()
+            }
+            if (!accepted) return
+            CursorTileService.refresh(appContext)
+            runCatching {
+                val intent = Intent(appContext, CursorModeService::class.java).setAction(ACTION_START)
+                if (Build.VERSION.SDK_INT >= 26) appContext.startForegroundService(intent)
+                else appContext.startService(intent)
+            }.onFailure {
+                synchronized(runtimeStateLock) {
+                    prefs.edit()
+                        .putBoolean(KEY_ACTIVE, false)
+                        .putBoolean(KEY_READY, false)
+                        .putString(KEY_PHASE, PHASE_IDLE)
+                        .putString(KEY_STATUS, "Cursor could not start.")
+                        .commit()
+                }
+                CursorTileService.refresh(appContext)
+                DiagnosticLog.add(appContext, "Cursor start request failed: ${DiagnosticLog.throwable(it)}")
+            }
+        }
+
+        internal fun requestStopInProcess(context: android.content.Context) {
+            val appContext = context.applicationContext
+            val prefs = appContext.getSharedPreferences(PREFERENCES, Service.MODE_PRIVATE)
+            val accepted = synchronized(runtimeStateLock) {
+                val state = CursorRuntimeState.fromPhase(prefs.getString(KEY_PHASE, PHASE_IDLE))
+                if (state == CursorRuntimeState.DISABLED || state == CursorRuntimeState.DISABLING) return
+                prefs.edit()
+                    .putBoolean(KEY_READY, false)
+                    .putString(KEY_PHASE, PHASE_STOPPING)
+                    .putString(KEY_STATUS, "Stopping cursor and restoring input…")
+                    .commit()
+            }
+            if (!accepted) return
+            CursorTileService.refresh(appContext)
+            runCatching {
+                appContext.startService(Intent(appContext, CursorModeService::class.java).setAction(ACTION_STOP))
+            }.onFailure {
+                DiagnosticLog.add(appContext, "Cursor stop request failed: ${DiagnosticLog.throwable(it)}")
+            }
+        }
+
+        internal fun runtimeSnapshotInProcess(context: android.content.Context): CursorRuntimeSnapshot {
+            val appContext = context.applicationContext
+            val prefs = appContext.getSharedPreferences(PREFERENCES, Service.MODE_PRIVATE)
+            return synchronized(runtimeStateLock) {
+                var state = CursorRuntimeState.fromPhase(prefs.getString(KEY_PHASE, PHASE_IDLE))
+                if (state != CursorRuntimeState.DISABLED &&
+                    prefs.getInt(KEY_BOOT_COUNT, -1) != MotionObservationService.bootCount(appContext)
+                ) {
+                    prefs.edit()
+                        .putBoolean(KEY_ACTIVE, false)
+                        .putBoolean(KEY_READY, false)
+                        .putString(KEY_PHASE, PHASE_IDLE)
+                        .putString(KEY_STATUS, "Cursor is disabled after device restart.")
+                        .commit()
+                    state = CursorRuntimeState.DISABLED
+                }
+                if (state == CursorRuntimeState.ENABLED && !runtimeActive) {
+                    requestStopInProcess(appContext)
+                    state = CursorRuntimeState.fromPhase(prefs.getString(KEY_PHASE, PHASE_IDLE))
+                }
+                CursorRuntimeSnapshot(state, prefs.getString(KEY_STATUS, "").orEmpty())
+            }
+        }
+
+        fun runtimeSnapshot(context: android.content.Context): CursorRuntimeSnapshot =
+            runCatching {
+                val bundle = context.contentResolver.call(
                     android.net.Uri.parse("content://${context.packageName}.recovery-status"),
                     RecoveryStatusProvider.METHOD_STATUS,
                     null,
                     null
+                ) ?: error("Cursor lifecycle state is unavailable.")
+                CursorRuntimeSnapshot(
+                    CursorRuntimeState.fromPhase(bundle.getString(RecoveryStatusProvider.KEY_CURSOR_PHASE)),
+                    bundle.getString(RecoveryStatusProvider.KEY_CURSOR_STATUS).orEmpty()
                 )
-            }.getOrNull()
-            val isRunning = status?.getBoolean(RecoveryStatusProvider.KEY_CURSOR_ACTIVE) == true
-            if (!isRunning) {
-                prefs.edit().putBoolean(KEY_ACTIVE, false).putBoolean(KEY_READY, false).apply()
-                CursorTileService.refresh(context)
+            }.getOrElse {
+                CursorRuntimeSnapshot(CursorRuntimeState.DISABLING, "Cursor state is unavailable.")
             }
-            return isRunning
-        }
+
+        fun runtimeState(context: android.content.Context): CursorRuntimeState =
+            runtimeSnapshot(context).state
+
     }
 
     private fun refreshTile() {

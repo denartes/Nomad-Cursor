@@ -10,11 +10,19 @@ class RecoveryStatusProvider : ContentProvider() {
     override fun onCreate() = true
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
-        if (method != METHOD_STATUS) return null
+        val appContext = context ?: return null
+        when (method) {
+            METHOD_CURSOR_START -> CursorModeService.requestStartInProcess(appContext)
+            METHOD_CURSOR_STOP -> CursorModeService.requestStopInProcess(appContext)
+            METHOD_STATUS -> Unit
+            else -> return null
+        }
+        val snapshot = CursorModeService.runtimeSnapshotInProcess(appContext)
         return Bundle().apply {
             putBoolean(KEY_CONNECTED, MotionObservationService.connected)
             putBoolean(KEY_KEY_FILTERING, MotionObservationService.keyFiltering)
-            putBoolean(KEY_CURSOR_ACTIVE, CursorModeService.runtimeActive)
+            putString(KEY_CURSOR_PHASE, snapshot.state.phase)
+            putString(KEY_CURSOR_STATUS, snapshot.status)
         }
     }
 
@@ -30,6 +38,9 @@ class RecoveryStatusProvider : ContentProvider() {
         const val METHOD_STATUS = "status"
         const val KEY_CONNECTED = "connected"
         const val KEY_KEY_FILTERING = "keyFiltering"
-        const val KEY_CURSOR_ACTIVE = "cursorActive"
+        const val KEY_CURSOR_PHASE = "cursorPhase"
+        const val KEY_CURSOR_STATUS = "cursorStatus"
+        const val METHOD_CURSOR_START = "cursorStart"
+        const val METHOD_CURSOR_STOP = "cursorStop"
     }
 }

@@ -10,19 +10,15 @@ import android.service.quicksettings.TileService
 class CursorTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
-        val active = CursorModeService.isActive(this)
-        val starting = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
-            .getBoolean(CursorModeService.KEY_ACTIVE, false) && !active
-        val phase = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
-            .getString(CursorModeService.KEY_PHASE, CursorModeService.PHASE_IDLE)
+        val cursorState = CursorModeService.runtimeState(this)
         val readyToStart = prerequisitesReady()
         qsTile?.apply {
             label = getString(R.string.app_name)
-            state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+            state = if (cursorState.tileActive) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             subtitle = when {
-                active -> "Cursor enabled · tap to disable"
-                phase == CursorModeService.PHASE_STOPPING -> "Stopping…"
-                starting -> "Starting…"
+                cursorState == CursorRuntimeState.ENABLED -> "Cursor enabled · tap to disable"
+                cursorState == CursorRuntimeState.DISABLING -> "Disabling…"
+                cursorState == CursorRuntimeState.ENABLING -> "Enabling…"
                 readyToStart -> "Tap to enable"
                 else -> "Open Nomad Cursor to set up"
             }
@@ -32,11 +28,14 @@ class CursorTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        val prefs = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
-        if (prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)) {
-            CursorModeService.requestStop(this)
-            refresh(this)
-            return
+        when (CursorModeService.runtimeState(this)) {
+            CursorRuntimeState.ENABLED -> {
+                CursorModeService.requestStop(this)
+                refresh(this)
+                return
+            }
+            CursorRuntimeState.ENABLING, CursorRuntimeState.DISABLING -> return
+            CursorRuntimeState.DISABLED -> Unit
         }
         val wirelessLifecycle = WirelessDebuggingLifecycle(this)
         if ((!wirelessLifecycle.canManage() && wirelessLifecycle.isEnabled() != true) || !hasIdentity() ||

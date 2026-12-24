@@ -745,14 +745,14 @@ class MainActivity : Activity() {
             ?: Intent(Settings.ACTION_SETTINGS)
 
     private fun toggleCursorMode() {
-        val prefs = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
-        if (CursorModeService.isActive(this)) {
-            CursorModeService.requestStop(this)
-            return
-        }
-        if (prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)) {
-            CursorModeService.requestStop(this)
-            return
+        when (CursorModeService.runtimeState(this)) {
+            CursorRuntimeState.ENABLED -> {
+                CursorModeService.requestStop(this)
+                updateRuntimeUi()
+                return
+            }
+            CursorRuntimeState.ENABLING, CursorRuntimeState.DISABLING -> return
+            CursorRuntimeState.DISABLED -> Unit
         }
         when (RecoveryReadiness.check(this, logFailure = true)) {
             RecoveryStatus.DISABLED -> {
@@ -779,25 +779,17 @@ class MainActivity : Activity() {
             return
         }
         CursorModeService.requestStart(this)
-        cursorButton.isEnabled = false
-        cursorButton.text = "Starting Cursor…"
+        updateRuntimeUi()
     }
 
     private fun updateRuntimeUi() {
         if (!::cursorButton.isInitialized) return
-        val prefs = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
-        val ready = CursorModeService.isActive(this)
-        val phase = prefs.getString(CursorModeService.KEY_PHASE, CursorModeService.PHASE_IDLE)
-        cursorButton.text = when {
-            ready -> "Disable Cursor"
-            phase == CursorModeService.PHASE_STARTING -> "Cancel startup"
-            phase == CursorModeService.PHASE_STOPPING -> "Stopping Cursor…"
-            else -> "Enable Cursor"
-        }
-        cursorButton.isEnabled = ready || phase == CursorModeService.PHASE_STARTING ||
-            !prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)
+        val snapshot = CursorModeService.runtimeSnapshot(this)
+        val state = snapshot.state
+        cursorButton.text = state.buttonLabel
+        cursorButton.isEnabled = state.canToggle
         if (::cursorStatus.isInitialized) {
-            cursorStatus.text = prefs.getString(CursorModeService.KEY_STATUS, "").orEmpty()
+            cursorStatus.text = snapshot.status
         }
         val readiness = RecoveryReadiness.check(this)
         if (::recoveryStatus.isInitialized) {

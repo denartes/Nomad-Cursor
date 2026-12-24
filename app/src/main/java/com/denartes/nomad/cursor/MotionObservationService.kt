@@ -24,8 +24,7 @@ class MotionObservationService : AccessibilityService() {
             DiagnosticLog.add(this, "Emergency hardware shortcut activated; stopping cursor mode.")
             runCatching {
                 disableCursorCapture("Emergency hardware stop.")
-                startService(android.content.Intent(this, CursorModeService::class.java)
-                    .setAction(CursorModeService.ACTION_STOP))
+                CursorModeService.requestStop(this)
             }.onFailure { DiagnosticLog.add(this, "Emergency stop request failed: ${DiagnosticLog.throwable(it)}") }
             val port = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
                 .getInt(CursorModeService.KEY_PORT, 0)
@@ -83,8 +82,7 @@ class MotionObservationService : AccessibilityService() {
             val wasCapturing = cursorCaptureEnabled
             disableCursorCapture("Recovery service stop requested.")
             if (wasCapturing) {
-                startService(android.content.Intent(this, CursorModeService::class.java)
-                    .setAction(CursorModeService.ACTION_STOP))
+                CursorModeService.requestStop(this)
             }
         }
         return START_NOT_STICKY
@@ -100,8 +98,7 @@ class MotionObservationService : AccessibilityService() {
                     DiagnosticLog.add(this, "Accessibility gesture processing failed after UHID initialization: ${DiagnosticLog.throwable(failure)}")
                     mainHandler.post {
                         disableCursorCapture("Gesture processing failed.")
-                        startService(android.content.Intent(this, CursorModeService::class.java)
-                            .setAction(CursorModeService.ACTION_STOP))
+                        CursorModeService.requestStop(this)
                     }
                 } finally {
                     copy.recycle()
@@ -130,8 +127,7 @@ class MotionObservationService : AccessibilityService() {
     override fun onInterrupt() {
         DiagnosticLog.add(this, "Accessibility service interrupted.")
         disableCursorCapture("Accessibility service interrupted.")
-        startService(android.content.Intent(this, CursorModeService::class.java)
-            .setAction(CursorModeService.ACTION_STOP))
+        CursorModeService.requestStop(this)
     }
 
     override fun onDestroy() {
