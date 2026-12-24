@@ -6,7 +6,7 @@ is adapted from Nomad DEX's app/src/main/java/com/denartes/nomad/dex/TrackpadCon
 The UHID report descriptor and report framing in UhidShellMain.kt are adapted from
 Nomad DEX's app/src/main/java/com/denartes/nomad/dex/privileged/UhidMouseProtocol.kt.
 The DEX backend in UhidMouseBackend.kt requires a non-primary display for DeX; Nomad
-Cursor adapts the report backend for display 0 and obtains active display dimensions.
+Cursor adapts the UHID report backend for system-wide relative input on display 0.
 Copyright 2026 Nomad DEX contributors, Apache License 2.0.
 Source: https://github.com/denartes/Nomad-DEX
 

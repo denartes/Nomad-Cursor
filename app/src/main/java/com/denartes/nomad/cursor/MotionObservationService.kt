@@ -10,7 +10,6 @@ import android.view.KeyEvent
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityEvent
-import android.hardware.display.DisplayManager
 import com.trinadhthatakula.wadb.Wadb
 
 class MotionObservationService : AccessibilityService() {
@@ -227,18 +226,8 @@ class MotionObservationService : AccessibilityService() {
             onComplete(Result.failure(IllegalStateException("Accessibility recovery service is not connected with key filtering enabled.")))
             return
         }
-        val display = (getSystemService(DISPLAY_SERVICE) as DisplayManager)
-            .getDisplay(android.view.Display.DEFAULT_DISPLAY)
-        if (display == null) {
-            onComplete(Result.failure(IllegalStateException("Primary display is unavailable.")))
-            return
-        }
-        val size = android.graphics.Point()
-        display.getRealSize(size)
         val pointerSettings = getSharedPreferences(PointerSettings.PREFERENCES, MODE_PRIVATE)
         val processor = TouchGestureProcessor(
-            size.x.coerceAtLeast(1),
-            size.y.coerceAtLeast(1),
             pointerSettings.getFloat(PointerSettings.POINTER_SENSITIVITY, 1f),
             pointerSettings.getFloat(PointerSettings.SCROLL_SENSITIVITY, 1f),
             touchHandler,

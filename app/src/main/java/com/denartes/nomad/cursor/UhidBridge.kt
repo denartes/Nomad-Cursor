@@ -6,7 +6,7 @@ import com.trinadhthatakula.wadb.WadbSession
 import com.trinadhthatakula.wadb.WadbTerminal
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -26,8 +26,8 @@ class UhidBridge(
     private val starting = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val movementQueued = AtomicBoolean(false)
-    private val pendingX = AtomicInteger()
-    private val pendingY = AtomicInteger()
+    private val pendingX = AtomicLong()
+    private val pendingY = AtomicLong()
     @Volatile var ready = false
         private set
     @Volatile var captureReady = false
@@ -207,15 +207,17 @@ class UhidBridge(
     fun perform(action: PointerAction) {
         if (!ready) return
         val command = when (action.type) {
+            PointerAction.Type.RELATIVE_MOVE -> {
+                enqueueMovement(action.x, action.y)
+                return
+            }
             PointerAction.Type.HOVER, PointerAction.Type.MOVE -> {
                 val dx = action.x - lastX
                 val dy = action.y - lastY
                 lastX = action.x
                 lastY = action.y
                 if (dx == 0 && dy == 0) return
-                pendingX.addAndGet(dx)
-                pendingY.addAndGet(dy)
-                scheduleMovement()
+                enqueueMovement(dx, dy)
                 return
             }
             PointerAction.Type.DOWN, PointerAction.Type.UP -> {
@@ -229,15 +231,28 @@ class UhidBridge(
         }
     }
 
+    private fun enqueueMovement(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        pendingX.addAndGet(dx.toLong())
+        pendingY.addAndGet(dy.toLong())
+        scheduleMovement()
+    }
+
     private fun scheduleMovement() {
         if (!movementQueued.compareAndSet(false, true)) return
         commandExecutor.execute {
             while (true) {
-                val dx = pendingX.getAndSet(0)
-                val dy = pendingY.getAndSet(0)
-                if (dx != 0 || dy != 0) sendCommand("MOVE $dx $dy")
+                var remainingX = pendingX.getAndSet(0L)
+                var remainingY = pendingY.getAndSet(0L)
+                while (remainingX != 0L || remainingY != 0L) {
+                    val dx = remainingX.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+                    val dy = remainingY.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+                    sendCommand("MOVE $dx $dy")
+                    remainingX -= dx
+                    remainingY -= dy
+                }
                 movementQueued.set(false)
-                if (pendingX.get() == 0 && pendingY.get() == 0 || !movementQueued.compareAndSet(false, true)) break
+                if (pendingX.get() == 0L && pendingY.get() == 0L || !movementQueued.compareAndSet(false, true)) break
             }
         }
     }

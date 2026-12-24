@@ -5,18 +5,17 @@ import android.view.MotionEvent
 import android.view.ViewConfiguration
 
 internal class TouchGestureProcessor(
-    private val width: Int,
-    private val height: Int,
     pointerSensitivity: Float,
     scrollSensitivity: Float,
     private val handler: Handler,
     private val emit: (PointerAction) -> Unit
 ) : AutoCloseable {
     private val controller = TrackpadController(
-        width,
-        height,
+        1,
+        1,
         pointerSensitivity.coerceIn(0.25f, 3f),
-        scrollSensitivity.coerceIn(0.25f, 3f)
+        scrollSensitivity.coerceIn(0.25f, 3f),
+        movementMode = MovementMode.RELATIVE
     )
     private val touchSlop = 8f
     private var downX = 0f
@@ -116,7 +115,7 @@ internal class TouchGestureProcessor(
             moved = true
             handler.removeCallbacks(beginDrag)
         }
-        controller.move(event.x, event.y, width.toFloat(), height.toFloat()).forEach(emit)
+        controller.move(event.x, event.y, 1f, 1f).forEach(emit)
     }
 
     private fun up(event: MotionEvent) {

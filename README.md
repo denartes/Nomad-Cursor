@@ -31,7 +31,9 @@ Wireless debugging should only be enabled on a network you trust. Re-pair if aut
 
 ## Gesture reference
 
-The gesture state machine is adapted from Nomad DEX's `TrackpadController`. It supports relative one-finger movement, deferred single tap, double-click, long-press drag, two-finger right-click and vertical scroll. Pointer and scroll sensitivity are configurable in-app. Gesture tests run as local unit tests. Gestures are not forwarded to a usable system-wide cursor unless the target's UHID path initializes and routes events.
+The gesture state machine is adapted from Nomad DEX's `TrackpadController`. It supports relative one-finger movement, deferred single tap, double-click, long-press drag, two-finger right-click and vertical scroll. System-wide cursor mode emits sensitivity-adjusted relative deltas directly; it does not track or clamp a phone-display cursor position. Fractional deltas are retained between reports, including across finger lifts. The in-app gesture demonstration continues to use its own bounded visual cursor. Pointer and scroll sensitivity are configurable in-app.
+
+The change removes Cursor's display-sized movement ceiling but does not establish Parsec compatibility. Android's routing and Parsec's handling of the virtual mouse still require validation on the target device.
 
 ## Interception investigation
 

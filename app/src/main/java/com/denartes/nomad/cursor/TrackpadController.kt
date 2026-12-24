@@ -10,8 +10,10 @@ data class PointerAction(
     val button: MouseButton? = null,
     val scroll: Int = 0
 ) {
-    enum class Type { HOVER, MOVE, DOWN, UP, SCROLL }
+    enum class Type { HOVER, MOVE, RELATIVE_MOVE, DOWN, UP, SCROLL }
 }
+
+enum class MovementMode { BOUNDED_CURSOR, RELATIVE }
 
 class TrackpadController(
     private val width: Int,
@@ -20,12 +22,15 @@ class TrackpadController(
     var scrollSensitivity: Float = 1f,
     private val touchSlop: Float = 8f,
     private val tapTimeoutMs: Long = 250L,
-    private val scrollSlop: Float = 10f
+    private val scrollSlop: Float = 10f,
+    private val movementMode: MovementMode = MovementMode.BOUNDED_CURSOR
 ) {
-    var cursorX = width / 2f
-        private set
-    var cursorY = height / 2f
-        private set
+    private var boundedCursorX: Float? =
+        (width / 2f).takeIf { movementMode == MovementMode.BOUNDED_CURSOR }
+    private var boundedCursorY: Float? =
+        (height / 2f).takeIf { movementMode == MovementMode.BOUNDED_CURSOR }
+    val cursorX: Float get() = boundedCursorX ?: 0f
+    val cursorY: Float get() = boundedCursorY ?: 0f
     private var touching = false
     private var multiTouch = false
     private var moved = false
@@ -35,6 +40,8 @@ class TrackpadController(
     private var lastY = 0f
     private var accumulatedX = 0f
     private var accumulatedY = 0f
+    private var fractionalX = 0f
+    private var fractionalY = 0f
     private var multiStart = 0L
     private var multiStartY = 0f
     private var centroidY = 0f
@@ -76,10 +83,22 @@ class TrackpadController(
             my = accumulatedY * beyond
             moved = true
         }
+        if (movementMode == MovementMode.RELATIVE) {
+            fractionalX += mx * pointerSensitivity
+            fractionalY += my * pointerSensitivity
+            val deltaX = fractionalX.toInt()
+            val deltaY = fractionalY.toInt()
+            fractionalX -= deltaX
+            fractionalY -= deltaY
+            return if (deltaX == 0 && deltaY == 0) emptyList()
+            else listOf(PointerAction(PointerAction.Type.RELATIVE_MOVE, deltaX, deltaY))
+        }
         val scale = minOf(viewWidth / width, viewHeight / height)
         if (scale <= 0f) return emptyList()
-        cursorX = (cursorX + mx * pointerSensitivity / scale).coerceIn(0f, (width - 1).toFloat())
-        cursorY = (cursorY + my * pointerSensitivity / scale).coerceIn(0f, (height - 1).toFloat())
+        boundedCursorX = ((boundedCursorX ?: width / 2f) + mx * pointerSensitivity / scale)
+            .coerceIn(0f, (width - 1).toFloat())
+        boundedCursorY = ((boundedCursorY ?: height / 2f) + my * pointerSensitivity / scale)
+            .coerceIn(0f, (height - 1).toFloat())
         return listOf(action(if (held) PointerAction.Type.MOVE else PointerAction.Type.HOVER))
     }
 
