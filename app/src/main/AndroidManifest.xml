@@ -31,6 +31,7 @@
             android:name=".MotionObservationService"
             android:exported="true"
             android:label="Nomad Cursor motion diagnostics"
+            android:process=":recovery"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -49,6 +50,10 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
+        <service
+            android:name=".CursorModeService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <service
             android:name=".OverlayCaptureService"
             android:exported="false" />

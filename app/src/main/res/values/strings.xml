@@ -1,5 +1,4 @@
 <resources>
     <string name="app_name">Nomad Cursor</string>
-    <string name="accessibility_description">Experimental motion-event diagnostics. This service does not consume touch events.</string>
-    <string name="cursor_unavailable">System-wide input capture and an independent emergency recovery path are not verified on this firmware. Cursor mode remains safely disabled.</string>
+    <string name="accessibility_description">Provides the independent Volume Up + Volume Down emergency stop for the timed cursor test and optional motion diagnostics.</string>
 </resources>

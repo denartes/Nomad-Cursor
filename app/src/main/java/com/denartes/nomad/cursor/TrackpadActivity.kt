@@ -17,7 +17,7 @@ class TrackpadActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(TrackpadSurface())
-        bridge = UhidBridge(this) { message -> DiagnosticLog.add(this, message) }
+        bridge = UhidBridge(this, onDiagnostic = { message -> DiagnosticLog.add(this, message) })
         runCatching {
             discovery = Wadb.discoverConnectionPort(this, { port ->
                 if (port != null && bridge?.ready != true) bridge?.start(port)

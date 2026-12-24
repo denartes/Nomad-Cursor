@@ -42,7 +42,7 @@ class DeveloperDiagnosticsActivity : Activity() {
             setTextColor(getColor(R.color.nomad_text))
         })
         content.addView(TextView(this).apply {
-            text = "Experimental tools only. System-wide touch interception is not enabled."
+            text = "Runtime reports and input-capture failures appear below. Main screen starts a 30-second system-wide cursor test."
             textSize = 14f
             setTextColor(getColor(R.color.nomad_secondary_text))
         })
@@ -86,11 +86,11 @@ class DeveloperDiagnosticsActivity : Activity() {
         button(content, "Refresh diagnostics") { refreshDiagnostics() }
         content.addView(TextView(this).apply {
             text = """
-                Trackpad test attempts native UHID mouse output on display 0 through the paired ADB shell. Cursor routing and event delivery are unverified until device testing.
+                Trackpad test attempts native UHID mouse output on display 0 through the paired ADB shell.
                 Accessibility motion events (API 34+) are observe-only here: Android gives onMotionEvent no consume result. Do not treat this mode as system-wide interception.
                 The explicitly started overlay prototype consumes touch events and covers the screen. Mouse pass-through is unverified; use it only for the 10-second test. The Quick Settings tile stops it.
-                The 30-second watchdog disables requested motion sources. Add the Nomad Cursor tile in Quick Settings; it stops experiments and attempts to kill the remote UHID shell.
-                Experimental input interception remains disabled by default.
+                The main-screen timed test uses InputManagerGlobal.monitorGestureInput on display 0 and InputMonitor.pilferPointers for touchscreen-source events; mouse-source events are left alone. InputManagerService checks MONITOR_INPUT for monitor creation and pointer pilfering. Samsung permission denials are logged with the thrown exception.
+                The cursor test is opt-in and limited to 30 seconds. Enable this accessibility service first; holding Volume Up and Volume Down together for one second requests an independent ADB shell-process stop. If that path is unavailable, the shell-side timeout destroys the UHID device and closes its input monitor.
             """.trimIndent()
             textSize = 14f
         })
@@ -184,6 +184,17 @@ class DeveloperDiagnosticsActivity : Activity() {
                     val monitor = managerClass.methods.firstOrNull { it.name == "monitorGestureInput" }
                     appendLine("Runtime hidden monitorGestureInput reflection=${monitor?.toGenericString() ?: "not exposed"}")
                 }.onFailure { appendLine("Hidden InputManager API reflection failed: ${DiagnosticLog.throwable(it)}") }
+                runCatching {
+                    val manager = Class.forName("android.hardware.input.InputManagerGlobal")
+                    val monitor = manager.getMethod("monitorGestureInput", String::class.java, Int::class.javaPrimitiveType)
+                    val inputMonitor = Class.forName("android.view.InputMonitor")
+                    val pilfer = inputMonitor.getMethod("pilferPointers")
+                    val receiver = Class.forName("android.view.InputEventReceiver")
+                        .getConstructor(Class.forName("android.view.InputChannel"), android.os.Looper::class.java)
+                    appendLine("Runtime capture API: ${monitor.toGenericString()}")
+                    appendLine("Runtime pilfer API: ${pilfer.toGenericString()}")
+                    appendLine("Runtime receiver constructor: ${receiver.toGenericString()}")
+                }.onFailure { appendLine("Runtime system input capture API probe failed: ${DiagnosticLog.throwable(it)}") }
                 runCatching {
                     val display = (getSystemService(DISPLAY_SERVICE) as DisplayManager)
                         .getDisplay(android.view.Display.DEFAULT_DISPLAY)

@@ -1,0 +1,207 @@
+package com.denartes.nomad.cursor
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import com.trinadhthatakula.wadb.Wadb
+import java.util.concurrent.Executors
+
+class CursorModeService : Service() {
+    private val handler = Handler(Looper.getMainLooper())
+    private var bridge: UhidBridge? = null
+    private var startWatchdog: Runnable? = null
+    private var activeWatchdog: Runnable? = null
+    private var stopping = false
+    private val emergencyWorker = Executors.newSingleThreadExecutor()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> stopMode("Cursor test stopped.")
+            ACTION_START -> startMode(intent)
+            else -> stopSelf(startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun killPrivilegedCapture(port: Int) {
+        runCatching {
+            Wadb.connect(port, identityName = "nomad-cursor").use { session ->
+                val uid = session.shell("id -u").stdout.trim()
+                check(uid == "2000") { "Expected Android shell UID 2000, received $uid." }
+                session.shell(
+                    "for p in $(pgrep -f '[c]om.denartes.nomad.cursor.UhidShellMain'); do kill \"\$p\"; done"
+                )
+            }
+        }.onFailure {
+            DiagnosticLog.add(this, "Independent emergency stop could not reach the shell process; its 30-second watchdog remains active: ${DiagnosticLog.throwable(it)}")
+        }
+    }
+
+    private fun startMode(intent: Intent) {
+        if (bridge != null) return
+        val port = intent.getIntExtra(EXTRA_PORT, -1)
+        val seconds = intent.getIntExtra(EXTRA_SECONDS, 30).coerceIn(5, 30)
+        if (port !in 1..65535) {
+            DiagnosticLog.add(this, "Cursor test refused: no valid discovered Wireless debugging port.")
+            stopSelf()
+            return
+        }
+        stopping = false
+        val prefs = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
+        val saved = prefs.edit()
+            .putBoolean(KEY_ACTIVE, true)
+            .putBoolean(KEY_READY, false)
+            .putLong(KEY_DEADLINE, SystemClock.elapsedRealtime() + START_TIMEOUT_MS + seconds * 1000L)
+            .putInt(KEY_PORT, port)
+            .putInt(KEY_BOOT_COUNT, MotionObservationService.bootCount(this))
+            .commit()
+        if (!saved) {
+            DiagnosticLog.add(this, "Cursor test refused: recovery state could not be saved.")
+            stopSelf()
+            return
+        }
+        startForegroundCompat(notification("Starting 30-second system cursor test…"))
+        startWatchdog = Runnable { stopMode("Cursor test did not initialize before its watchdog expired.") }
+            .also { handler.postDelayed(it, START_TIMEOUT_MS) }
+        bridge = UhidBridge(
+            this,
+            onDiagnostic = { message -> DiagnosticLog.add(this, message) },
+            onCaptureState = { ready, detail ->
+                handler.post {
+                    if (stopping) return@post
+                    if (ready) {
+                        startWatchdog?.let(handler::removeCallbacks)
+                        startWatchdog = null
+                        prefs.edit()
+                            .putBoolean(KEY_READY, true)
+                            .putLong(KEY_DEADLINE, SystemClock.elapsedRealtime() + seconds * 1000L)
+                            .apply()
+                        getSystemService(NotificationManager::class.java)
+                            .notify(NOTIFICATION_ID, notification("Experimental cursor active · auto-stops in $seconds seconds."))
+                        activeWatchdog = Runnable {
+                            stopMode("Timed cursor test expired.")
+                        }.also { handler.postDelayed(it, seconds * 1000L) }
+                    } else {
+                        stopMode(detail?.let { "Cursor test stopped: ${it.take(400)}" } ?: "Cursor test stopped.")
+                    }
+                }
+            }
+        ).also { it.start(port, seconds) }
+        DiagnosticLog.add(this, "Started time-limited system input capture request on primary display; maximum duration=$seconds seconds.")
+    }
+
+    private fun stopMode(reason: String) {
+        if (stopping) return
+        stopping = true
+        startWatchdog?.let(handler::removeCallbacks)
+        activeWatchdog?.let(handler::removeCallbacks)
+        startWatchdog = null
+        activeWatchdog = null
+        val oldBridge = bridge
+        bridge = null
+        val prefs = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
+        val wasActive = prefs.getBoolean(KEY_ACTIVE, false)
+        val storedPort = prefs.getInt(KEY_PORT, 0)
+        oldBridge?.close()
+        if (oldBridge == null && wasActive && storedPort in 1..65535) {
+            emergencyWorker.execute {
+                killPrivilegedCapture(storedPort)
+                handler.post { finishStop(reason) }
+            }
+            return
+        }
+        finishStop(reason)
+    }
+
+    private fun finishStop(reason: String) {
+        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
+            .putBoolean(KEY_ACTIVE, false)
+            .putBoolean(KEY_READY, false)
+            .putLong(KEY_DEADLINE, 0)
+            .apply()
+        getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
+        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        DiagnosticLog.add(this, reason)
+        stopSelf()
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun notification(message: String): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, "Experimental cursor test", NotificationManager.IMPORTANCE_LOW)
+        )
+        val stopIntent = Intent(this, CursorModeService::class.java).setAction(ACTION_STOP)
+        val stopAction = PendingIntent.getService(
+            this,
+            NOTIFICATION_ID,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentTitle("Nomad Cursor")
+            .setContentText(message)
+            .setOngoing(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .addAction(
+                Notification.Action.Builder(
+                    android.graphics.drawable.Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                    "Stop cursor",
+                    stopAction
+                ).build()
+            )
+            .build()
+    }
+
+    override fun onDestroy() {
+        startWatchdog?.let(handler::removeCallbacks)
+        activeWatchdog?.let(handler::removeCallbacks)
+        bridge?.close()
+        bridge = null
+        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
+            .putBoolean(KEY_ACTIVE, false)
+            .putBoolean(KEY_READY, false)
+            .putLong(KEY_DEADLINE, 0)
+            .apply()
+        emergencyWorker.shutdownNow()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_START = "com.denartes.nomad.cursor.action.START_CURSOR_TEST"
+        const val ACTION_STOP = "com.denartes.nomad.cursor.action.STOP_CURSOR_TEST"
+        const val EXTRA_PORT = "connection_port"
+        const val EXTRA_SECONDS = "capture_seconds"
+        const val PREFERENCES = "cursor_mode"
+        const val KEY_ACTIVE = "active"
+        const val KEY_READY = "ready"
+        const val KEY_DEADLINE = "deadline"
+        const val KEY_PORT = "connection_port"
+        const val KEY_BOOT_COUNT = "boot_count"
+        const val NOTIFICATION_ID = 202
+        private const val CHANNEL_ID = "cursor_test"
+        private const val START_TIMEOUT_MS = 20_000L
+    }
+}

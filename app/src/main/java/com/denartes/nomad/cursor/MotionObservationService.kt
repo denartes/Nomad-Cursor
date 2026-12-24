@@ -6,9 +6,11 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityEvent
+import com.trinadhthatakula.wadb.Wadb
 import java.util.concurrent.TimeUnit
 
 class MotionObservationService : AccessibilityService() {
@@ -17,6 +19,37 @@ class MotionObservationService : AccessibilityService() {
     private var deadline = 0L
     private var lastMoveLogAt = 0L
     private lateinit var stopWatchdog: Runnable
+    private val emergencyHandler = Handler(android.os.Looper.getMainLooper())
+    private val emergencyChord = VolumeKeyChord(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN)
+    private val emergencyStop = Runnable {
+        if (emergencyChord.isActive) {
+            DiagnosticLog.add(this, "Emergency hardware shortcut activated; stopping system cursor test.")
+            runCatching {
+                startService(android.content.Intent(this, CursorModeService::class.java)
+                    .setAction(CursorModeService.ACTION_STOP))
+            }.onFailure { DiagnosticLog.add(this, "Emergency stop request failed: ${DiagnosticLog.throwable(it)}") }
+            val port = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
+                .getInt(CursorModeService.KEY_PORT, 0)
+            if (port in 1..65535) Thread({
+                runCatching {
+                    Wadb.connect(port, identityName = "nomad-cursor").use { session ->
+                        check(session.shell("id -u").stdout.trim() == "2000") {
+                            "Wireless debugging did not provide the Android shell identity."
+                        }
+                        session.shell(
+                            "for p in $(pgrep -f '[c]om.denartes.nomad.cursor.UhidShellMain'); do kill \"\$p\"; done"
+                        )
+                    }
+                    DiagnosticLog.add(this, "Independent volume-key recovery terminated the privileged cursor input process.")
+                }.onFailure {
+                    DiagnosticLog.add(this, "Independent volume-key recovery could not reach ADB; the capture watchdog remains active: ${DiagnosticLog.throwable(it)}")
+                }
+            }, "nomad-cursor-hardware-emergency-stop").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -88,6 +121,22 @@ class MotionObservationService : AccessibilityService() {
         }
     }
 
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return false
+        }
+        val wasLatched = emergencyChord.isActive
+        val isLatched = emergencyChord.update(event.keyCode, event.action == KeyEvent.ACTION_DOWN)
+        if (isLatched && !wasLatched) {
+            emergencyHandler.removeCallbacks(emergencyStop)
+            emergencyHandler.postDelayed(emergencyStop, EMERGENCY_HOLD_MS)
+        }
+        if (!isLatched && wasLatched) {
+            emergencyHandler.removeCallbacks(emergencyStop)
+        }
+        return wasLatched || isLatched
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
     override fun onInterrupt() {
         DiagnosticLog.add(this, "Accessibility service interrupted.")
@@ -95,6 +144,7 @@ class MotionObservationService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        emergencyHandler.removeCallbacks(emergencyStop)
         if (::watchdog.isInitialized) watchdog.removeCallbacks(stopWatchdog)
         if (watchdogThread.isAlive) watchdogThread.quitSafely()
         super.onDestroy()
@@ -127,6 +177,7 @@ class MotionObservationService : AccessibilityService() {
         const val KEY_DEADLINE = "observation_deadline"
         const val KEY_BOOT_COUNT = "observation_boot_count"
         const val ACTION_START = "com.denartes.nomad.cursor.START_OBSERVATION"
+        private const val EMERGENCY_HOLD_MS = 1_000L
         fun start(context: android.content.Context, seconds: Int) {
             val until = ExperimentWindow.deadline(SystemClock.elapsedRealtime(), seconds, 120)
             context.getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -146,6 +197,13 @@ class MotionObservationService : AccessibilityService() {
         }
         fun bootCount(context: android.content.Context): Int =
             runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
+        fun isRecoveryEnabled(context: android.content.Context): Boolean = runCatching {
+            val manager = context.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
+                as android.view.accessibility.AccessibilityManager
+            val expected = "${context.packageName}/${MotionObservationService::class.java.name}"
+            manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                .any { it.id == expected }
+        }.getOrDefault(false)
         fun stop(context: android.content.Context) {
             context.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putLong(KEY_DEADLINE, 0).apply()
             runCatching {

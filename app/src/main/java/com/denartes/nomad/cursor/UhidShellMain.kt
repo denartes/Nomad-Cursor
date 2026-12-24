@@ -5,6 +5,7 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.exitProcess
 
 /**
@@ -26,9 +27,12 @@ object UhidShellMain {
     @JvmStatic
     fun main(args: Array<String>) {
         var device: RandomAccessFile? = null
-        var buttons = 0
+        val buttons = AtomicInteger()
         val cleaned = AtomicBoolean(false)
         var watchdog: Thread? = null
+        var capture: SystemTouchCapture? = null
+        var lastX = 0
+        var lastY = 0
         try {
             val activeDevice = RandomAccessFile("/dev/uhid", "rw")
             device = activeDevice
@@ -78,7 +82,7 @@ object UhidShellMain {
                 when (fields.firstOrNull()?.uppercase()) {
                     "MOVE" -> {
                         require(fields.size == 3)
-                        send(activeDevice, fields[1].toInt(), fields[2].toInt(), 0, buttons)
+                        send(activeDevice, fields[1].toInt(), fields[2].toInt(), 0, buttons.get())
                     }
                     "BUTTON" -> {
                         require(fields.size == 3)
@@ -87,12 +91,77 @@ object UhidShellMain {
                             "RIGHT" -> 2
                             else -> error("Button must be LEFT or RIGHT.")
                         }
-                        buttons = if (fields[2] == "DOWN") buttons or mask else buttons and mask.inv()
-                        send(activeDevice, 0, 0, 0, buttons)
+                        val state = buttons.updateAndGet { old ->
+                            if (fields[2] == "DOWN") old or mask else old and mask.inv()
+                        }
+                        send(activeDevice, 0, 0, 0, state)
                     }
                     "SCROLL" -> {
                         require(fields.size == 2)
-                        send(activeDevice, 0, 0, fields[1].toInt().coerceIn(-127, 127), buttons)
+                        send(activeDevice, 0, 0, fields[1].toInt().coerceIn(-127, 127), buttons.get())
+                    }
+                    "CAPTURE" -> {
+                        require(fields.size == 6) {
+                            "CAPTURE expects seconds, display width, display height, pointer sensitivity and scroll sensitivity."
+                        }
+                        check(capture == null) { "Touch capture is already active." }
+                        val seconds = fields[1].toInt().coerceIn(5, 30)
+                        val width = fields[2].toInt().coerceAtLeast(1)
+                        val height = fields[3].toInt().coerceAtLeast(1)
+                        val pointerSensitivity = fields[4].toFloat().coerceIn(0.25f, 3f)
+                        val scrollSensitivity = fields[5].toFloat().coerceIn(0.25f, 3f)
+                        lastX = width / 2
+                        lastY = height / 2
+                        capture = SystemTouchCapture(
+                            width,
+                            height,
+                            pointerSensitivity,
+                            scrollSensitivity,
+                            onAction = { action ->
+                                when (action.type) {
+                                    PointerAction.Type.HOVER, PointerAction.Type.MOVE -> {
+                                        val dx = action.x - lastX
+                                        val dy = action.y - lastY
+                                        lastX = action.x
+                                        lastY = action.y
+                                        send(activeDevice, dx, dy, 0, buttons.get())
+                                    }
+                                    PointerAction.Type.DOWN, PointerAction.Type.UP -> {
+                                        val mask = if (action.button == MouseButton.SECONDARY) 2 else 1
+                                        val state = buttons.updateAndGet { old ->
+                                            if (action.type == PointerAction.Type.DOWN) old or mask else old and mask.inv()
+                                        }
+                                        send(activeDevice, 0, 0, 0, state)
+                                    }
+                                    PointerAction.Type.SCROLL ->
+                                        send(activeDevice, 0, 0, action.scroll.coerceIn(-127, 127), buttons.get())
+                                }
+                            },
+                            onFailure = { failure ->
+                                System.err.println("CAPTURE_ERROR|${failure.stackTraceToString()}")
+                                System.err.flush()
+                            }
+                        )
+                        System.err.println("CAPTURE_READY|display=0|seconds=$seconds")
+                        System.err.flush()
+                        Thread({
+                            Thread.sleep(seconds * 1000L)
+                            if (cleaned.compareAndSet(false, true)) {
+                                System.err.println("CAPTURE_WATCHDOG_EXPIRED")
+                                runCatching {
+                                    capture?.close()
+                                    synchronized(activeDevice) {
+                                        send(activeDevice, 0, 0, 0, 0)
+                                        activeDevice.write(ByteBuffer.allocate(4).order(ByteOrder.nativeOrder()).putInt(1).array())
+                                        activeDevice.close()
+                                    }
+                                }.onFailure { System.err.println("CAPTURE_WATCHDOG_CLEANUP_ERROR|${it.stackTraceToString()}") }
+                                exitProcess(0)
+                            }
+                        }, "nomad-cursor-capture-watchdog").apply {
+                            isDaemon = true
+                            start()
+                        }
                     }
                     "STOP" -> break
                     else -> error("Unsupported UHID operation.")
@@ -103,6 +172,7 @@ object UhidShellMain {
         } finally {
             if (cleaned.compareAndSet(false, true)) {
                 watchdog?.interrupt()
+                runCatching { capture?.close() }
                 runCatching {
                     device?.let {
                         synchronized(it) {
