@@ -2,20 +2,6 @@ plugins {
     id("com.android.application")
 }
 
-val hiddenApiStubsClasses = layout.buildDirectory.dir("intermediates/hidden-api-stubs/classes")
-val compileHiddenApiStubs = tasks.register<JavaCompile>("compileHiddenApiStubs") {
-    source(fileTree("src/hiddenApi/java"))
-    classpath = files(androidComponents.sdkComponents.bootClasspath)
-    destinationDirectory.set(hiddenApiStubsClasses)
-    options.release.set(17)
-}
-val hiddenApiStubsJar = tasks.register<Jar>("hiddenApiStubsJar") {
-    dependsOn(compileHiddenApiStubs)
-    archiveFileName.set("nomad-cursor-hidden-api-stubs.jar")
-    destinationDirectory.set(layout.buildDirectory.dir("intermediates/hidden-api-stubs"))
-    from(hiddenApiStubsClasses)
-}
-
 android {
     namespace = "com.denartes.nomad.cursor"
     compileSdk {
@@ -48,7 +34,6 @@ kotlin {
 }
 
 dependencies {
-    compileOnly(files(hiddenApiStubsJar.flatMap { it.archiveFile }))
     implementation("com.trinadhthatakula:wadb:1.0.2")
     testImplementation("junit:junit:4.13.2")
 }

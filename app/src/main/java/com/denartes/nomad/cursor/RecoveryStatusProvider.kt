@@ -14,6 +14,7 @@ class RecoveryStatusProvider : ContentProvider() {
         return Bundle().apply {
             putBoolean(KEY_CONNECTED, MotionObservationService.connected)
             putBoolean(KEY_KEY_FILTERING, MotionObservationService.keyFiltering)
+            putBoolean(KEY_CURSOR_ACTIVE, CursorModeService.runtimeActive)
         }
     }
 
@@ -29,5 +30,6 @@ class RecoveryStatusProvider : ContentProvider() {
         const val METHOD_STATUS = "status"
         const val KEY_CONNECTED = "connected"
         const val KEY_KEY_FILTERING = "keyFiltering"
+        const val KEY_CURSOR_ACTIVE = "cursorActive"
     }
 }

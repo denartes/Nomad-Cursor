@@ -2,11 +2,11 @@ package com.denartes.nomad.cursor
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import java.util.concurrent.Executor
 
 class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -38,11 +39,12 @@ class MainActivity : Activity() {
     private lateinit var connectionStatus: TextView
     private lateinit var pairingButton: Button
     private lateinit var cursorButton: Button
-    private lateinit var cursorExplanation: TextView
+    private lateinit var recoveryStatus: TextView
+    private lateinit var recoveryButton: Button
     private val refreshUi = object : Runnable {
         override fun run() {
             if (!activityResumed) return
-            updateCursorButton()
+            updateRuntimeUi()
             uiHandler.postDelayed(this, 750)
         }
     }
@@ -132,7 +134,7 @@ class MainActivity : Activity() {
         if (state.stage in WAITING_STAGES) evaluateStartup()
         else if (state.stage == StartupStage.IDLE && connection.hasIdentity && !connectionVerified) beginStartup()
         updatePairingButton()
-        updateCursorButton()
+        updateRuntimeUi()
         uiHandler.removeCallbacks(refreshUi)
         uiHandler.post(refreshUi)
         uiHandler.removeCallbacks(connectionHealthCheck)
@@ -166,10 +168,6 @@ class MainActivity : Activity() {
                     evaluateStartup()
                 } else fail("Notifications are required for Wireless debugging pairing. Allow them, then retry.")
             }
-            CURSOR_NOTIFICATION_PERMISSION -> {
-                if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) toggleCursorMode()
-                else showToast("Allow notifications before starting the timed cursor test so its stop action is available.")
-            }
         }
     }
 
@@ -202,24 +200,19 @@ class MainActivity : Activity() {
     private fun createContent(): View {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
             setBackgroundColor(getColor(R.color.nomad_background))
         }
-        content.addView(label("NOMAD CURSOR", 28f, R.color.nomad_text, Gravity.CENTER))
-        content.addView(label("A virtual trackpad for Android", 15f, R.color.nomad_secondary_text, Gravity.CENTER))
-        content.addView(space(24))
+        content.addView(label("Nomad Cursor", 27f, R.color.nomad_text))
+        content.addView(label("A virtual trackpad for Android", 14f, R.color.nomad_secondary_text))
+        content.addView(space(12))
 
-        val statusPanel = panel()
-        statusPanel.addView(label("WIRELESS DEBUGGING", 12f, R.color.nomad_secondary_text))
-        connectionStatus = label("Checking local connection…", 16f, R.color.nomad_text)
+        connectionStatus = label("Wireless debugging · checking…", 14f, R.color.nomad_text)
         connectionStatus.setOnClickListener {
             if (connection.hasIdentity) beginStartup()
         }
-        statusPanel.addView(connectionStatus)
-        content.addView(statusPanel, matchWidth())
-
+        content.addView(connectionStatus, matchWidth())
         pairingButton = Button(this).apply {
-            text = "Pair Wireless debugging"
+            text = "Set up Wireless debugging"
             isAllCaps = false
             setOnClickListener { onPairAction() }
             setOnLongClickListener {
@@ -230,45 +223,52 @@ class MainActivity : Activity() {
             }
         }
         content.addView(pairingButton, matchWidth())
-        content.addView(space(18))
+
+        recoveryStatus = label("", 14f, R.color.nomad_text)
+        content.addView(recoveryStatus, matchWidth())
+        recoveryButton = Button(this).apply {
+            text = "Enable accessibility recovery"
+            isAllCaps = false
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
+        content.addView(recoveryButton, matchWidth())
+        content.addView(space(8))
 
         cursorButton = Button(this).apply {
-            text = "Enable Cursor (30-second test)"
-            textSize = 18f
+            text = "Enable Cursor"
+            textSize = 17f
             isAllCaps = false
             setOnClickListener { toggleCursorMode() }
         }
         content.addView(cursorButton, matchWidth())
-        cursorExplanation = label(
-            "Emergency stop: hold Volume Up and Volume Down together for one second. The test stops automatically after 30 seconds.",
-            13f,
+        content.addView(label(
+            "Emergency disable: hold Volume Up + Volume Down for one second.",
+            12f,
             R.color.nomad_secondary_text,
-            Gravity.CENTER
-        )
-        content.addView(cursorExplanation, matchWidth())
-        content.addView(space(20))
-
-        content.addView(label("Cursor sensitivity", 15f, R.color.nomad_text))
-        content.addView(sensitivity(PointerSettings.POINTER_SENSITIVITY, "Cursor"))
-        content.addView(label("Scroll sensitivity", 15f, R.color.nomad_text))
-        content.addView(sensitivity(PointerSettings.SCROLL_SENSITIVITY, "Scroll"))
-        content.addView(space(14))
-
-        val gestures = panel()
-        gestures.addView(label("GESTURES", 12f, R.color.nomad_secondary_text))
-        gestures.addView(label("One finger · move cursor\nTap · left click · double tap · double-click\nHold and move · drag\nTwo-finger tap · right-click\nTwo-finger movement · scroll", 14f, R.color.nomad_text))
-        content.addView(gestures, matchWidth())
-
-        content.addView(Button(this).apply {
-            text = "Developer diagnostics"
-            isAllCaps = false
-            setOnClickListener { startActivity(Intent(this@MainActivity, DeveloperDiagnosticsActivity::class.java)) }
-        }, matchWidth())
-        content.addView(Button(this).apply {
-            text = "About · Apache-2.0 · version 0.1.0"
-            isAllCaps = false
-            setOnClickListener { showToast("Nomad Cursor 0.1.0 · Apache License 2.0") }
-        }, matchWidth())
+        ), matchWidth())
+        content.addView(space(8))
+        content.addView(sensitivity(PointerSettings.POINTER_SENSITIVITY, "Cursor sensitivity"))
+        content.addView(sensitivity(PointerSettings.SCROLL_SENSITIVITY, "Scroll sensitivity"))
+        content.addView(space(8))
+        content.addView(label(
+            "Move · tap to click · double tap · hold and drag\nTwo fingers · right-click or scroll",
+            13f, R.color.nomad_text
+        ), matchWidth())
+        content.addView(TextView(this).apply {
+            text = "v${packageManager.getPackageInfo(packageName, 0).versionName}  ·  Apache-2.0  ·  Nomad DEX attribution in app notices"
+            textSize = 10f
+            setTextColor(getColor(R.color.nomad_secondary_text))
+            setPadding(0, dp(12), 0, 0)
+        })
+        content.addView(TextView(this).apply {
+            text = "Add Quick Settings tile"
+            textSize = 12f
+            setTextColor(getColor(R.color.nomad_primary))
+            setPadding(0, dp(8), 0, 0)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { requestQuickSettingsTile() }
+        })
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             addView(content, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -278,20 +278,31 @@ class MainActivity : Activity() {
         return scroll
     }
 
-    private fun sensitivity(key: String, kind: String): View {
+    private fun sensitivity(key: String, title: String): View {
         val prefs = getSharedPreferences(PointerSettings.PREFERENCES, MODE_PRIVATE)
-        return SeekBar(this).apply {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        val value = label(" ", 13f, R.color.nomad_text)
+        val seekBar = SeekBar(this).apply {
             max = 275
             progress = ((prefs.getFloat(key, 1f) - 0.25f) * 100).toInt().coerceIn(0, max)
+            value.text = "$title · ${"%.2f".format(progress / 100f + 0.25f)}×"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                    if (fromUser) prefs.edit().putFloat(key, 0.25f + progress / 100f).apply()
+                    val sensitivity = 0.25f + progress / 100f
+                    value.text = "$title · ${"%.2f".format(sensitivity)}×"
+                    if (fromUser) prefs.edit().putFloat(key, sensitivity).apply()
                 }
                 override fun onStartTrackingTouch(bar: SeekBar) = Unit
                 override fun onStopTrackingTouch(bar: SeekBar) = Unit
             })
-            contentDescription = "$kind sensitivity"
+            contentDescription = title
         }
+        container.addView(value)
+        container.addView(seekBar)
+        return container
     }
 
     private fun onPairAction() {
@@ -649,6 +660,8 @@ class MainActivity : Activity() {
             connection.pairingPort != null -> "Pair using Android notification"
             else -> "Set up Wireless debugging"
         }
+        pairingButton.visibility =
+            if (connection.hasIdentity && connectionVerified) View.GONE else View.VISIBLE
         if (::connectionStatus.isInitialized && connection.hasIdentity && connectionVerified) {
             connectionStatus.text = "Connected · Wireless debugging is ready."
         }
@@ -660,18 +673,18 @@ class MainActivity : Activity() {
 
     private fun toggleCursorMode() {
         val prefs = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
-        if (prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)) {
-            startService(Intent(this, CursorModeService::class.java).setAction(CursorModeService.ACTION_STOP))
+        if (CursorModeService.isActive(this)) {
+            CursorModeService.requestStop(this)
             return
         }
         when (RecoveryReadiness.check(this, logFailure = true)) {
             RecoveryStatus.DISABLED -> {
-                showToast("Enable Nomad Cursor recovery in Accessibility settings before starting the timed test.")
+                showToast("Enable Nomad Cursor recovery in Accessibility settings before starting.")
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 return
             }
             RecoveryStatus.CONNECTING, RecoveryStatus.UNAVAILABLE -> {
-                showToast("Nomad Cursor recovery is not ready. Check diagnostics and try again.")
+                showToast("Nomad Cursor recovery is not ready yet.")
                 return
             }
             RecoveryStatus.READY -> Unit
@@ -681,58 +694,56 @@ class MainActivity : Activity() {
             showToast("Pair Nomad Cursor and wait for Wireless debugging to connect.")
             return
         }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), CURSOR_NOTIFICATION_PERMISSION)
-            return
-        }
-        val serviceIntent = Intent(this, CursorModeService::class.java)
-            .setAction(CursorModeService.ACTION_START)
-            .putExtra(CursorModeService.EXTRA_PORT, port)
-            .putExtra(CursorModeService.EXTRA_SECONDS, 30)
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(serviceIntent) else startService(serviceIntent)
+        CursorModeService.requestStart(this, port)
         cursorButton.isEnabled = false
-        cursorButton.text = "Starting timed cursor test…"
+        cursorButton.text = "Starting Cursor…"
     }
 
-    private fun updateCursorButton() {
+    private fun updateRuntimeUi() {
         if (!::cursorButton.isInitialized) return
         val prefs = getSharedPreferences(CursorModeService.PREFERENCES, MODE_PRIVATE)
-        val active = prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)
-        val deadline = prefs.getLong(CursorModeService.KEY_DEADLINE, 0)
-        val wrongBoot = prefs.getInt(CursorModeService.KEY_BOOT_COUNT, -1) != MotionObservationService.bootCount(this)
-        if (active && (wrongBoot || (deadline > 0 && android.os.SystemClock.elapsedRealtime() >= deadline))) {
-            prefs.edit()
-                .putBoolean(CursorModeService.KEY_ACTIVE, false)
-                .putBoolean(CursorModeService.KEY_READY, false)
-                .putLong(CursorModeService.KEY_DEADLINE, 0)
-                .apply()
+        val ready = CursorModeService.isActive(this)
+        cursorButton.text = when {
+            ready -> "Disable Cursor"
+            prefs.getBoolean(CursorModeService.KEY_ACTIVE, false) -> "Starting Cursor…"
+            else -> "Enable Cursor"
         }
-        val stillActive = active && !wrongBoot &&
-            !(deadline > 0 && android.os.SystemClock.elapsedRealtime() >= deadline)
-        cursorButton.text = if (stillActive) "Disable Cursor" else "Enable Cursor (30-second test)"
-        cursorButton.isEnabled = true
-        cursorExplanation.text = when (RecoveryReadiness.check(this)) {
-            RecoveryStatus.READY ->
-                "Touchscreen-only interception with native UHID mouse · stops automatically after 30 seconds. Emergency stop: hold Volume Up and Volume Down together for one second."
-            RecoveryStatus.DISABLED ->
-                "Enable Nomad Cursor recovery in Accessibility settings before starting. Emergency stop: hold Volume Up and Volume Down together for one second."
-            RecoveryStatus.CONNECTING ->
-                "Nomad Cursor recovery is enabled but not ready. Check diagnostics before starting."
-            RecoveryStatus.UNAVAILABLE ->
-                "Could not check Nomad Cursor recovery. Check diagnostics before starting."
+        cursorButton.isEnabled = ready || !prefs.getBoolean(CursorModeService.KEY_ACTIVE, false)
+        val readiness = RecoveryReadiness.check(this)
+        if (::recoveryStatus.isInitialized) {
+            recoveryStatus.text = when (readiness) {
+                RecoveryStatus.READY -> "Accessibility recovery · ready"
+                RecoveryStatus.DISABLED -> "Accessibility recovery · needs enabling"
+                RecoveryStatus.CONNECTING -> "Accessibility recovery · connecting…"
+                RecoveryStatus.UNAVAILABLE -> "Accessibility recovery · unavailable"
+            }
         }
+        if (::recoveryButton.isInitialized) recoveryButton.visibility =
+            if (readiness == RecoveryStatus.READY) View.GONE else View.VISIBLE
+    }
+
+    private fun requestQuickSettingsTile() {
+        if (Build.VERSION.SDK_INT < 33) {
+            showToast("Add Nomad Cursor from Quick Settings tile editing.")
+            return
+        }
+        runCatching {
+            val manager = getSystemService(StatusBarManager::class.java)
+            manager.requestAddTileService(
+                ComponentName(this, CursorTileService::class.java),
+                getString(R.string.app_name),
+                Icon.createWithResource(this, R.drawable.ic_cursor),
+                Executor { command -> runOnUiThread(command) }
+            ) { result ->
+                if (result != StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED &&
+                    result != StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED
+                ) showToast("The Quick Settings tile was not added.")
+            }
+        }.onFailure { showToast("Open Quick Settings and add Nomad Cursor from tile editing.") }
     }
 
     private fun setConnectionStatus(text: String) {
         if (::connectionStatus.isInitialized) connectionStatus.text = text
-    }
-
-    private fun panel() = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(18), dp(14), dp(18), dp(14))
-        setBackgroundColor(getColor(R.color.nomad_surface))
     }
 
     private fun label(text: String, size: Float, color: Int, gravity: Int = Gravity.START) =
@@ -764,10 +775,9 @@ class MainActivity : Activity() {
         const val EXTRA_FORCE_PAIRING = "force_wireless_debugging_pairing"
         const val EXTRA_PAIRING_SUCCEEDED = "wireless_debugging_pairing_succeeded"
         private const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
-        private const val WIRELESS_DEBUGGING_SETTING = "adb_wifi_enabled"
+        internal const val WIRELESS_DEBUGGING_SETTING = "adb_wifi_enabled"
         private const val LOCAL_NETWORK_REQUEST = 22
         private const val NOTIFICATION_PERMISSION_REQUEST = 20
-        private const val CURSOR_NOTIFICATION_PERMISSION = 21
         private const val STARTUP_POLL_INTERVAL_MS = 1_000L
         private const val CONNECTION_HEALTH_INTERVAL_MS = 30_000L
         private const val STATE_STAGE = "startup_stage"

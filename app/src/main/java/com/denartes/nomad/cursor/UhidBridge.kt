@@ -33,8 +33,6 @@ class UhidBridge(
     @Volatile var captureReady = false
         private set
     @Volatile private var captureSeconds: Int? = null
-    private var lastX = 540
-    private var lastY = 1170
 
     fun start(port: Int, captureSeconds: Int? = null) {
         if (!starting.compareAndSet(false, true)) return
@@ -74,8 +72,6 @@ class UhidBridge(
                     }
                     terminal = opened
                 }
-                appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                    .putLong(KEY_ACTIVE_UNTIL, System.currentTimeMillis() + 120_000L).apply()
                 Thread({
                     var endDetail = "ADB terminal ended before the privileged process exit status was received."
                     var processExitSeen = false
@@ -87,8 +83,6 @@ class UhidBridge(
                                 when (UhidShellOutput.classify(outputLine)) {
                                     UhidShellEvent.READY -> {
                                         ready = true
-                                        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                                            .putLong(KEY_ACTIVE_UNTIL, System.currentTimeMillis() + 120_000L).apply()
                                         this.captureSeconds?.let { seconds ->
                                             runCatching {
                                                 commandExecutor.execute capture@{
@@ -96,7 +90,7 @@ class UhidBridge(
                                                         if (closed.get() || terminal !== opened) return@capture
                                                         launchCaptureLock.withLock {
                                                             if (closed.get() || terminal !== opened) return@capture
-                                                                    opened.sendLine("ARM_TIMEOUT $seconds")
+                                                            opened.sendLine("ARM_TIMEOUT $seconds")
                                                         }
                                                     }.onFailure {
                                                         if (!closed.get() && session === connected) {
@@ -129,8 +123,6 @@ class UhidBridge(
                                         ready = false
                                         captureReady = false
                                         onCaptureState(false, "UHID initialization or processing failed: ${outputLine.substringAfter("UHID_ERROR|").take(1000)}")
-                                        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                                            .putLong(KEY_ACTIVE_UNTIL, 0).apply()
                                     }
                                     UhidShellEvent.STOPPED -> {
                                         ready = false
@@ -161,8 +153,6 @@ class UhidBridge(
                     synchronized(lifecycleLock) {
                         if (terminal === opened) {
                             terminal = null
-                            appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                                .putLong(KEY_ACTIVE_UNTIL, 0).apply()
                         }
                         if (session === connected) session = null
                     }
@@ -194,8 +184,6 @@ class UhidBridge(
                         if (terminal === openedTerminal) terminal = null
                         if (session === connectedSession) session = null
                     }
-                    appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                        .putLong(KEY_ACTIVE_UNTIL, 0).apply()
                 }
                 runCatching { openedTerminal?.close() }
                 runCatching { connectedSession?.close() }
@@ -208,16 +196,7 @@ class UhidBridge(
         if (!ready) return
         val command = when (action.type) {
             PointerAction.Type.RELATIVE_MOVE -> {
-                enqueueMovement(action.x, action.y)
-                return
-            }
-            PointerAction.Type.HOVER, PointerAction.Type.MOVE -> {
-                val dx = action.x - lastX
-                val dy = action.y - lastY
-                lastX = action.x
-                lastY = action.y
-                if (dx == 0 && dy == 0) return
-                enqueueMovement(dx, dy)
+                enqueueMovement(action.deltaX, action.deltaY)
                 return
             }
             PointerAction.Type.DOWN, PointerAction.Type.UP -> {
@@ -283,10 +262,8 @@ class UhidBridge(
         }
         ready = false
         captureReady = false
-        if (captureSeconds != null) onCaptureState(false, "Cursor test stopped.")
+        if (captureSeconds != null) onCaptureState(false, "Cursor mode stopped.")
         starting.set(false)
-        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putLong(KEY_ACTIVE_UNTIL, 0).apply()
         connectionExecutor.shutdownNow()
         commandExecutor.shutdownNow()
     }
@@ -302,7 +279,5 @@ class UhidBridge(
             activeBridge?.perform(action)
         }
 
-        const val PREFS = "uhid_experiment"
-        const val KEY_ACTIVE_UNTIL = "active_until"
     }
 }

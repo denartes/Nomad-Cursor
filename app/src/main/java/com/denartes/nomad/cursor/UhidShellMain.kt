@@ -9,7 +9,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.exitProcess
 
 /**
- * Experimental app_process entry point. The paired ADB shell runs this process so it can access
+ * Privileged app_process entry point. The paired ADB shell runs this process so it can access
  * /dev/uhid. The process has a hard lifetime limit and destroys the UHID device on every exit.
  */
 object UhidShellMain {

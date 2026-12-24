@@ -14,6 +14,8 @@ import android.os.Looper
 import android.os.SystemClock
 import com.trinadhthatakula.wadb.Wadb
 import java.util.concurrent.Executors
+import android.content.ComponentName
+import android.service.quicksettings.TileService
 
 class CursorModeService : Service() {
     private val handler = Handler(Looper.getMainLooper())
@@ -23,7 +25,7 @@ class CursorModeService : Service() {
     private val recoveryWatchdog = object : Runnable {
         override fun run() {
             if (RecoveryReadiness.check(this@CursorModeService, logFailure = true) != RecoveryStatus.READY) {
-                stopMode("Cursor test stopped: recovery service is no longer ready.")
+                stopMode("Cursor mode stopped: recovery service is no longer ready.")
             } else {
                 handler.postDelayed(this, 1_000L)
             }
@@ -36,7 +38,7 @@ class CursorModeService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_STOP -> stopMode("Cursor test stopped.")
+            ACTION_STOP -> stopMode("Cursor mode stopped.")
             ACTION_START -> startMode(intent)
             else -> stopSelf(startId)
         }
@@ -61,14 +63,14 @@ class CursorModeService : Service() {
     private fun startMode(intent: Intent) {
         if (bridge != null) return
         if (RecoveryReadiness.check(this, logFailure = true) != RecoveryStatus.READY) {
-            DiagnosticLog.add(this, "Cursor test refused: recovery service is not ready.")
+            DiagnosticLog.add(this, "Cursor mode refused: recovery service is not ready.")
             stopSelf()
             return
         }
         val port = intent.getIntExtra(EXTRA_PORT, -1)
         val seconds = intent.getIntExtra(EXTRA_SECONDS, 30).coerceIn(5, 30)
         if (port !in 1..65535) {
-            DiagnosticLog.add(this, "Cursor test refused: no valid discovered Wireless debugging port.")
+            DiagnosticLog.add(this, "Cursor mode refused: no valid discovered Wireless debugging port.")
             stopSelf()
             return
         }
@@ -82,11 +84,12 @@ class CursorModeService : Service() {
             .putInt(KEY_BOOT_COUNT, MotionObservationService.bootCount(this))
             .commit()
         if (!saved) {
-            DiagnosticLog.add(this, "Cursor test refused: recovery state could not be saved.")
+            DiagnosticLog.add(this, "Cursor mode refused: recovery state could not be saved.")
             stopSelf()
             return
         }
-        startForegroundCompat(notification("Starting 30-second system cursor test…"))
+        refreshTile()
+        startForegroundCompat(notification("Starting cursor mode…"))
         handler.postDelayed(recoveryWatchdog, 1_000L)
         startWatchdog = Runnable { stopMode("Privileged process readiness timed out before input capture became ready.") }
             .also { handler.postDelayed(it, START_TIMEOUT_MS) }
@@ -96,7 +99,7 @@ class CursorModeService : Service() {
             onCaptureState = { shellReady, detail ->
                 if (!shellReady) {
                     handler.post {
-                        if (!stopping) stopMode(detail?.let { "Cursor test stopped: ${it.take(400)}" } ?: "Cursor test stopped.")
+                        if (!stopping) stopMode(detail?.let { "Cursor mode stopped: ${it.take(400)}" } ?: "Cursor mode stopped.")
                     }
                 } else {
                     MotionObservationService.activateCursorCapture { activated ->
@@ -108,15 +111,17 @@ class CursorModeService : Service() {
                             }.onSuccess {
                                 startWatchdog?.let(handler::removeCallbacks)
                                 startWatchdog = null
+                                runtimeActive = true
                                 prefs.edit()
                                     .putBoolean(KEY_READY, true)
                                     .putLong(KEY_DEADLINE, SystemClock.elapsedRealtime() + seconds * 1000L)
                                     .apply()
                                 getSystemService(NotificationManager::class.java)
-                                    .notify(NOTIFICATION_ID, notification("Experimental cursor active · auto-stops in $seconds seconds."))
+                                    .notify(NOTIFICATION_ID, notification("Cursor active · safety stop in $seconds seconds."))
                                 activeWatchdog = Runnable {
-                                    stopMode("Timed cursor test expired.")
+                                    stopMode("Cursor safety timeout expired.")
                                 }.also { handler.postDelayed(it, seconds * 1000L) }
+                                refreshTile()
                             }
                         }
                     }
@@ -132,6 +137,8 @@ class CursorModeService : Service() {
     private fun stopMode(reason: String) {
         if (stopping) return
         stopping = true
+        runtimeActive = false
+        refreshTile()
         startWatchdog?.let(handler::removeCallbacks)
         activeWatchdog?.let(handler::removeCallbacks)
         handler.removeCallbacks(recoveryWatchdog)
@@ -161,6 +168,8 @@ class CursorModeService : Service() {
             .putBoolean(KEY_READY, false)
             .putLong(KEY_DEADLINE, 0)
             .apply()
+        runtimeActive = false
+        refreshTile()
         getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
         if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else {
             @Suppress("DEPRECATION")
@@ -181,7 +190,7 @@ class CursorModeService : Service() {
     private fun notification(message: String): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Experimental cursor test", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "Nomad Cursor", NotificationManager.IMPORTANCE_LOW)
         )
         val stopIntent = Intent(this, CursorModeService::class.java).setAction(ACTION_STOP)
         val stopAction = PendingIntent.getService(
@@ -219,6 +228,8 @@ class CursorModeService : Service() {
             .putBoolean(KEY_READY, false)
             .putLong(KEY_DEADLINE, 0)
             .apply()
+        runtimeActive = false
+        refreshTile()
         emergencyWorker.shutdownNow()
         super.onDestroy()
     }
@@ -237,5 +248,59 @@ class CursorModeService : Service() {
         const val NOTIFICATION_ID = 202
         private const val CHANNEL_ID = "cursor_test"
         private const val START_TIMEOUT_MS = 20_000L
+        @Volatile internal var runtimeActive = false
+
+        fun requestStart(context: android.content.Context, port: Int) {
+            val intent = Intent(context, CursorModeService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_PORT, port)
+                .putExtra(EXTRA_SECONDS, 30)
+            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+            else context.startService(intent)
+        }
+
+        fun requestStop(context: android.content.Context) {
+            context.startService(Intent(context, CursorModeService::class.java).setAction(ACTION_STOP))
+        }
+
+        fun isActive(context: android.content.Context): Boolean {
+            val prefs = context.getSharedPreferences(PREFERENCES, Service.MODE_PRIVATE)
+            if (!prefs.getBoolean(KEY_ACTIVE, false)) return false
+            val stale = prefs.getInt(KEY_BOOT_COUNT, -1) != MotionObservationService.bootCount(context) ||
+                prefs.getLong(KEY_DEADLINE, 0) <= SystemClock.elapsedRealtime()
+            if (stale) {
+                prefs.edit().putBoolean(KEY_ACTIVE, false).putBoolean(KEY_READY, false)
+                    .putLong(KEY_DEADLINE, 0).apply()
+                CursorTileService.refresh(context)
+                return false
+            }
+            if (!prefs.getBoolean(KEY_READY, false)) return false
+            val status = runCatching {
+                context.contentResolver.call(
+                    android.net.Uri.parse("content://${context.packageName}.recovery-status"),
+                    RecoveryStatusProvider.METHOD_STATUS,
+                    null,
+                    null
+                )
+            }.getOrNull()
+            val isRunning = status?.getBoolean(RecoveryStatusProvider.KEY_CURSOR_ACTIVE) == true
+            if (!isRunning) {
+                prefs.edit().putBoolean(KEY_ACTIVE, false).putBoolean(KEY_READY, false)
+                    .putLong(KEY_DEADLINE, 0).apply()
+                CursorTileService.refresh(context)
+            }
+            return isRunning
+        }
+    }
+
+    private fun refreshTile() {
+        if (Build.VERSION.SDK_INT >= 24) {
+            runCatching {
+                TileService.requestListeningState(
+                    this,
+                    ComponentName(this, CursorTileService::class.java)
+                )
+            }
+        }
     }
 }
