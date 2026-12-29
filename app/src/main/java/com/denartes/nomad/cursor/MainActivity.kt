@@ -2,8 +2,11 @@ package com.denartes.nomad.cursor
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.StatusBarManager
 import android.content.ComponentName
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
@@ -21,6 +24,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -34,12 +38,14 @@ class MainActivity : Activity() {
     private var connectionAttemptRunning = false
     private var startupOperationRunning = false
     private var managementGrantRunning = false
+    private val diagnosticsExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var connectionPort: Int? = null
     @Volatile private var connectionVerified = false
     @Volatile private var lastFailure: String? = null
     private lateinit var connectionStatus: TextView
     private lateinit var pairingButton: Button
     private lateinit var cursorButton: Button
+    private lateinit var diagnosticsButton: Button
     private lateinit var cursorStatus: TextView
     private lateinit var recoveryStatus: TextView
     private lateinit var recoveryButton: Button
@@ -276,6 +282,12 @@ class MainActivity : Activity() {
         content.addView(cursorButton, matchWidth())
         cursorStatus = label("", 12f, R.color.nomad_secondary_text)
         content.addView(cursorStatus, matchWidth())
+        diagnosticsButton = Button(this).apply {
+            text = "Run platform diagnostics"
+            isAllCaps = false
+            setOnClickListener { runPlatformDiagnostics() }
+        }
+        content.addView(diagnosticsButton, matchWidth())
         content.addView(label(
             "Emergency disable: hold Volume Up + Volume Down for one second.",
             12f,
@@ -780,6 +792,97 @@ class MainActivity : Activity() {
         }
         CursorModeService.requestStart(this)
         updateRuntimeUi()
+    }
+
+    private fun runPlatformDiagnostics() {
+        if (CursorModeService.runtimeState(this) != CursorRuntimeState.DISABLED) {
+            showToast("Disable Cursor before running the temporary UHID diagnostic.")
+            return
+        }
+        if (!connectionVerified) {
+            showToast("Connect Wireless debugging first to run shell diagnostics.")
+            return
+        }
+        if (diagnosticsExecutor.isShutdown) return
+        AlertDialog.Builder(this)
+            .setTitle("Run platform diagnostics?")
+            .setMessage(
+                "Collect device, network, shell and UHID access details, then create a temporary " +
+                    "stationary UHID mouse to test whether its shell process survives Wireless debugging shutdown. " +
+                    "It sends no input reports and self-destroys after at most 120 seconds. Cursor must be disabled."
+            )
+            .setPositiveButton("Run test") { _, _ -> collectPlatformDiagnostics() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun collectPlatformDiagnostics() {
+        diagnosticsButton.isEnabled = false
+        diagnosticsButton.text = "Collecting diagnostics…"
+        diagnosticsExecutor.execute {
+            val report = runCatching {
+                val appReport = PlatformDiagnostics.appSnapshot(this)
+                val shellReport = connection.runShellProbe(PlatformDiagnostics.shellSnapshotCommand())
+                val probeReport = if (PlatformDiagnostics.hasPendingProbe(this)) {
+                    PlatformDiagnostics.verifyProbe(this, connection)
+                } else {
+                    PlatformDiagnostics.startProbe(this, connection)
+                }
+                "Nomad Cursor platform diagnostics\n\n$appReport\nShell access probe:\n$shellReport\n" +
+                    "Offline persistence test:\n$probeReport\n\n" +
+                    "For the persistence test, turn Wireless debugging off (leave Wi-Fi state as desired), " +
+                    "wait several seconds, optionally terminate Nomad Cursor, turn Wireless debugging on, " +
+                    "reconnect, then run diagnostics again. Reboot ends the temporary process. " +
+                    "The temporary mouse sends no reports and self-destroys after at most 120 seconds."
+            }.getOrElse {
+                "Diagnostics failed: ${DiagnosticLog.throwable(it)}"
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                diagnosticsButton.isEnabled = true
+                diagnosticsButton.text = if (PlatformDiagnostics.hasPendingProbe(this)) {
+                    "Verify offline probe"
+                } else {
+                    "Run platform diagnostics"
+                }
+                showDiagnosticsReport(report)
+            }
+        }
+    }
+
+    private fun showDiagnosticsReport(report: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Platform diagnostics")
+            .setMessage(report)
+            .setPositiveButton("Copy report") { _, _ ->
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(
+                    ClipData.newPlainText("Nomad Cursor diagnostics", report)
+                )
+                showToast("Diagnostic report copied to clipboard.")
+            }
+            .setNeutralButton(if (PlatformDiagnostics.hasPendingProbe(this)) "Stop probe" else "Done") { _, _ ->
+                if (PlatformDiagnostics.hasPendingProbe(this)) stopDiagnosticProbe()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun stopDiagnosticProbe() {
+        if (!connectionVerified) {
+            showToast("Reconnect Wireless debugging to stop the probe. It self-stops after 120 seconds.")
+            return
+        }
+        diagnosticsButton.isEnabled = false
+        diagnosticsExecutor.execute {
+            val result = runCatching { PlatformDiagnostics.stopProbe(this, connection) }
+                .getOrElse { "Could not stop diagnostic probe: ${DiagnosticLog.throwable(it)}" }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                diagnosticsButton.isEnabled = true
+                diagnosticsButton.text = "Run platform diagnostics"
+                showDiagnosticsReport(result)
+            }
+        }
     }
 
     private fun updateRuntimeUi() {

@@ -18,6 +18,12 @@ Automatic `WRITE_SECURE_SETTINGS` granting and writes to `adb_wifi_enabled` have
 
 Cursor and scroll sensitivity are adjustable on the main screen and persist across app restarts. Gestures: one finger moves; tap clicks; double-tap double-clicks; hold and move drags; two-finger tap right-clicks; two-finger movement scrolls.
 
+## Platform diagnostics
+
+The **Run platform diagnostics** button records the device/build, Wi-Fi and cellular connectivity, Wireless debugging setting, shell UID/groups, SELinux state and `/dev/uhid`/`/dev/uinput` access. It can also run a temporary persistence probe: a shell-launched process creates a stationary UHID mouse, sends no reports, and automatically destroys it after at most 120 seconds. Cursor mode must be disabled before starting the probe.
+
+After starting the probe, turn Wireless debugging off, wait several seconds, then turn it back on and reconnect. Run diagnostics again to check whether the same helper process and UHID device survived. The report can be copied from the app. **Stop probe** requests early cleanup when ADB is reconnected; otherwise the helper self-terminates within 120 seconds. Reboot ends the helper. These are diagnostic experiments, not proof of supported offline operation; Samsung Galaxy S25/One UI behavior still requires physical-device testing.
+
 ## Technical notes
 
 On Android 14+, cursor mode requests only touchscreen motion sources through `AccessibilityServiceInfo.setMotionEventSources`. Android routes those touch events to the recovery accessibility service, which translates them to relative UHID mouse reports; mouse sources are excluded from accessibility capture. Normal touch delivery is restored when capture stops or the service disconnects.
