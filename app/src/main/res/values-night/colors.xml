@@ -1,0 +1,7 @@
+<resources>
+    <color name="nomad_background">#10131A</color>
+    <color name="nomad_surface">#1A202B</color>
+    <color name="nomad_primary">#8CB4FF</color>
+    <color name="nomad_text">#F1F3F8</color>
+    <color name="nomad_secondary_text">#B8C0D0</color>
+</resources>

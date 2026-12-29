@@ -1,0 +1,249 @@
+package com.denartes.nomad.cursor
+
+import android.content.Context
+import com.trinadhthatakula.wadb.Wadb
+import com.trinadhthatakula.wadb.WadbSession
+import com.trinadhthatakula.wadb.WadbTerminal
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+class UhidBridge(
+    context: Context,
+    private val onDiagnostic: (String) -> Unit,
+    private val onCaptureState: (Boolean, String?) -> Unit = { _, _ -> }
+) : AutoCloseable {
+    private val appContext = context.applicationContext
+    private val connectionExecutor = Executors.newSingleThreadExecutor()
+    private val commandExecutor = Executors.newSingleThreadExecutor()
+    private val lifecycleLock = Any()
+    private val launchCaptureLock = ReentrantLock()
+    @Volatile private var terminal: WadbTerminal? = null
+    @Volatile private var session: WadbSession? = null
+    private val starting = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private val processStopped = CountDownLatch(1)
+    private val movementQueued = AtomicBoolean(false)
+    private val pendingX = AtomicLong()
+    private val pendingY = AtomicLong()
+    @Volatile var ready = false
+        private set
+    fun start(port: Int) {
+        if (!starting.compareAndSet(false, true)) return
+        if (closed.get()) return
+        connectionExecutor.execute {
+            var connectedSession: WadbSession? = null
+            var openedTerminal: WadbTerminal? = null
+            var readerStarted = false
+            try {
+                val identityFingerprint = AdbPrivilegedConnection.requireUsableIdentity(appContext)
+                val connected = Wadb.connect(port, identityName = AdbPrivilegedConnection.IDENTITY)
+                connectedSession = connected
+                synchronized(lifecycleLock) {
+                    if (closed.get()) {
+                        connected.close()
+                        starting.set(false)
+                        return@execute
+                    }
+
+                    session = connected
+                }
+                check(identityFingerprint == AdbPrivilegedConnection.requireUsableIdentity(appContext)) {
+                    "The local ADB identity changed during connection."
+                }
+                val shellUid = connected.shell("id -u").stdout.trim()
+                check(shellUid == "2000") { "Expected paired Android shell UID 2000, got $shellUid." }
+                val opened = connected.openTerminal()
+                openedTerminal = opened
+                synchronized(lifecycleLock) {
+                    if (closed.get()) {
+                        opened.close()
+                        connected.close()
+                        session = null
+                        starting.set(false)
+                        return@execute
+                    }
+                    terminal = opened
+                }
+                Thread({
+                    var endDetail = "ADB terminal ended before the privileged process exit status was received."
+                    var processExitSeen = false
+                    runCatching {
+                        opened.output.bufferedReader().useLines { lines ->
+                            lines.forEach { line ->
+                                val outputLine = line.trimEnd('\r')
+                                onDiagnostic("UHID shell: ${outputLine.take(1000)}")
+                                when (UhidShellOutput.classify(outputLine)) {
+                                    UhidShellEvent.READY -> {
+                                        ready = true
+                                        onCaptureState(true, null)
+                                    }
+                                    UhidShellEvent.ERROR -> {
+                                        ready = false
+                                        onCaptureState(false, "UHID initialization or processing failed: ${outputLine.substringAfter("UHID_ERROR|").take(1000)}")
+                                    }
+                                    UhidShellEvent.STOPPED -> {
+                                        ready = false
+                                        processStopped.countDown()
+                                    }
+                                    UhidShellEvent.PROCESS_EXIT -> {
+                                        val status = outputLine.substringAfter(':').trim().toIntOrNull()
+                                        endDetail = "Privileged UHID process exited; status=${status ?: "unparseable"}."
+                                        processExitSeen = true
+                                        throw IllegalStateException(endDetail)
+                                    }
+                                    UhidShellEvent.OTHER -> Unit
+                                }
+                            }
+                        }
+                    }.onFailure {
+                        if (!closed.get() && !processExitSeen) {
+                            endDetail = "ADB terminal transport/read failure before process exit status: ${it.javaClass.simpleName}: ${it.message ?: "no detail"}."
+                            onDiagnostic("$endDetail ${DiagnosticLog.throwable(it)}")
+                        }
+                    }
+                    ready = false
+                    if (!closed.get()) {
+                        onDiagnostic(endDetail)
+                        onCaptureState(false, endDetail)
+                    }
+                    synchronized(lifecycleLock) {
+                        if (terminal === opened) {
+                            terminal = null
+                        }
+                        if (session === connected) session = null
+                    }
+                    runCatching { opened.close() }
+                    runCatching { connected.close() }
+                    starting.set(false)
+                }, "nomad-cursor-uhid-output").apply { isDaemon = true; start() }
+                readerStarted = true
+                val apkPath = appContext.applicationInfo.sourceDir
+                val quotedPath = "'" + apkPath.replace("'", "'\\''") + "'"
+                launchCaptureLock.withLock {
+                    if (closed.get() || terminal !== opened) return@execute
+                    opened.sendLine(
+                        "CLASSPATH=$quotedPath app_process /system/bin " +
+                            "com.denartes.nomad.cursor.UhidShellMain 2>&1; " +
+                            "status=\$?; echo UHID_PROCESS_EXIT:\$status"
+                    )
+                }
+                onDiagnostic("Sent privileged UHID launch command; awaiting process readiness.")
+            } catch (failure: Throwable) {
+                if (!closed.get() && (!readerStarted || session === connectedSession)) {
+                    onCaptureState(false, DiagnosticLog.throwable(failure))
+                    onDiagnostic("Could not start UHID service: ${DiagnosticLog.throwable(failure)}")
+                }
+                if (!readerStarted) {
+                    ready = false
+                    synchronized(lifecycleLock) {
+                        if (terminal === openedTerminal) terminal = null
+                        if (session === connectedSession) session = null
+                    }
+                }
+                runCatching { openedTerminal?.close() }
+                runCatching { connectedSession?.close() }
+                if (!readerStarted) starting.set(false)
+            }
+        }
+    }
+
+    fun perform(action: PointerAction) {
+        if (!ready) return
+        val command = when (action.type) {
+            PointerAction.Type.RELATIVE_MOVE -> {
+                enqueueMovement(action.deltaX, action.deltaY)
+                return
+            }
+            PointerAction.Type.DOWN, PointerAction.Type.UP -> {
+                val button = if (action.button == MouseButton.SECONDARY) "RIGHT" else "LEFT"
+                "BUTTON $button ${if (action.type == PointerAction.Type.DOWN) "DOWN" else "UP"}"
+            }
+            PointerAction.Type.SCROLL -> "SCROLL ${action.scroll}"
+        }
+        commandExecutor.execute {
+            sendCommand(command)
+        }
+    }
+
+    private fun enqueueMovement(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        pendingX.addAndGet(dx.toLong())
+        pendingY.addAndGet(dy.toLong())
+        scheduleMovement()
+    }
+
+    private fun scheduleMovement() {
+        if (!movementQueued.compareAndSet(false, true)) return
+        commandExecutor.execute {
+            while (true) {
+                var remainingX = pendingX.getAndSet(0L)
+                var remainingY = pendingY.getAndSet(0L)
+                while (remainingX != 0L || remainingY != 0L) {
+                    val dx = remainingX.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+                    val dy = remainingY.coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+                    sendCommand("MOVE $dx $dy")
+                    remainingX -= dx
+                    remainingY -= dy
+                }
+                movementQueued.set(false)
+                if (pendingX.get() == 0L && pendingY.get() == 0L || !movementQueued.compareAndSet(false, true)) break
+            }
+        }
+    }
+
+    private fun sendCommand(command: String) {
+        runCatching { terminal?.sendLine(command) }
+            .onFailure { onDiagnostic("UHID report send failed: ${DiagnosticLog.throwable(it)}") }
+    }
+
+    override fun close() {
+        closeAndAwait()
+    }
+
+    fun closeAndAwait(): Boolean {
+        if (!closed.compareAndSet(false, true)) return processStopped.count == 0L
+        if (activeBridge === this) activeBridge = null
+        ready = false
+        val stopSent = runCatching {
+            launchCaptureLock.withLock {
+                commandExecutor.submit { terminal?.sendLine("STOP") }.get(1, TimeUnit.SECONDS)
+            }
+            true
+        }.getOrDefault(false)
+        val stopped = stopSent && runCatching { processStopped.await(2, TimeUnit.SECONDS) }.getOrDefault(false)
+        val (opened, connected) = synchronized(lifecycleLock) {
+            (terminal to session).also {
+                terminal = null
+                session = null
+            }
+        }
+        runCatching { opened?.close() }
+        runCatching { connected?.close() }
+        if (!stopped) {
+            onDiagnostic("UHID process did not confirm device cleanup after STOP; privileged process termination is required.")
+        }
+        onCaptureState(false, "Cursor mode stopped.")
+        starting.set(false)
+        connectionExecutor.shutdownNow()
+        commandExecutor.shutdownNow()
+        return stopped
+    }
+
+    companion object {
+        @Volatile private var activeBridge: UhidBridge? = null
+
+        internal fun setActive(bridge: UhidBridge?) {
+            activeBridge = bridge
+        }
+
+        internal fun performActive(action: PointerAction) {
+            activeBridge?.perform(action)
+        }
+
+    }
+}
